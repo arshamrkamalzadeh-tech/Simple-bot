@@ -118,9 +118,12 @@ def now_iso():
 @retry
 def q(sql, params=(), fetch=None, write=False):
     """اجرای یک کوئری. fetch: 'one' | 'all' | None. اگر write=True کامیت می‌شه و lastrowid برمی‌گرده."""
+    t0 = time.time()
     conn = get_conn()
     c = conn.cursor()
     c.execute(sql, params)
+    if time.time() - t0 > 1:
+        log(f"🐢 DB: {time.time() - t0:.1f}s {sql[:40]}")
     res = None
     if fetch == "one":
         res = c.fetchone()
@@ -177,7 +180,7 @@ def init_db():
 
 
 # ---------------------------------------------------------------------------
-# تنظیمات قابل‌تغییر از پنل ادمین (جدول settings، با کش ۵ ثانیه‌ای)
+# تنظیمات قابل‌تغییر از پنل ادمین (جدول settings، با کش ۶۰ ثانیه‌ای)
 # ---------------------------------------------------------------------------
 _settings = {}
 _settings_ts = 0.0
@@ -187,7 +190,7 @@ _settings_lock = threading.Lock()
 def _load_settings():
     global _settings, _settings_ts
     with _settings_lock:
-        if time.time() - _settings_ts <= 5:
+        if time.time() - _settings_ts <= 60:
             return
         try:
             rows = q("SELECT key, value FROM settings", fetch="all") or []
@@ -195,11 +198,11 @@ def _load_settings():
             _settings_ts = time.time()
         except Exception as e:
             log("⚠️ خواندن تنظیمات ناموفق (با مقادیر قبلی/پیش‌فرض ادامه می‌دم):", e)
-            _settings_ts = time.time() - 3   # ۲ ثانیه‌ی دیگه دوباره تلاش می‌کنه
+            _settings_ts = time.time() - 58  # ۲ ثانیه‌ی دیگه دوباره تلاش می‌کنه
 
 
 def get_setting(key, default=""):
-    if time.time() - _settings_ts > 5:
+    if time.time() - _settings_ts > 60:
         _load_settings()
     v = _settings.get(key)
     return default if v is None else v
@@ -343,9 +346,12 @@ def now_iran():
 # API سروش
 # ---------------------------------------------------------------------------
 def api(method, payload=None, timeout=15):
+    t0 = time.time()
     try:
         r = SESSION.post(f"{BASE_URL}/{method}", json=payload or {}, timeout=timeout)
         j = r.json()
+        if time.time() - t0 > 2:
+            log(f"🐢 API {method}: {time.time() - t0:.1f}s")
         if not j.get("ok"):
             log("⚠️ API", method, j)
         return j
@@ -1050,6 +1056,7 @@ VERIFIED_GRACE = 86400          # اگر چک جواب نداد، کاربری �
 _member_ok = {}                 # (uid, کانال) -> زمان آخرین تایید
 _verified = {}                  # uid -> زمان آخرین تایید عضویت در همه‌ی کانال‌ها
 _gate_err = {"desc": "", "alert": 0.0}
+_member_err = {}                # کانال -> زمان آخرین چک ناموفق (تا ۶۰ ثانیه دوباره امتحان نمی‌شه)
 
 
 def parse_channel(raw):
@@ -1110,10 +1117,13 @@ def check_member(uid, link, fresh=False):
     ck = (uid, str(name).lower())
     if not fresh and time.time() - _member_ok.get(ck, 0) < MEMBER_TTL:
         return True
+    if not fresh and time.time() - _member_err.get(ck[1], 0) < MEMBER_TTL:
+        return None
     chat = name if isinstance(name, int) else "@" + name
     j = api("getChatMember", {"chat_id": chat, "user_id": uid}, timeout=8)
     if not j.get("ok"):
         _gate_err["desc"] = str(j.get("description") or "")[:200]
+        _member_err[ck[1]] = time.time()
         return None
     res = j.get("result") or {}
     status = str(res.get("status", "")).lower()
@@ -1664,8 +1674,10 @@ def handle_message(msg):
     text = (msg.get("text") or "").strip()
     photos = msg.get("photo")
 
-    if text.startswith("/start") or uid not in _known:
+    if uid not in _known:
         ensure_user(uid, ctx.username, ctx.first_name)
+    elif text.startswith("/start"):
+        BG.submit(ensure_user, uid, ctx.username, ctx.first_name)
     if text.startswith("/start") or text.startswith("/cancel"):
         steps.pop(chat_id, None)
         return show_menu(ctx)
@@ -1712,6 +1724,8 @@ def handle_message(msg):
 
 
 def process_update(update):
+    t0 = time.time()
+    sent = (update.get("message") or {}).get("date")
     try:
         if "callback_query" in update:
             chat = ((update["callback_query"].get("message") or {}).get("chat") or {})
@@ -1740,10 +1754,16 @@ def process_update(update):
     except Exception as e:
         log("⚠️ خطا در پردازش آپدیت:", repr(e))
         reset_conn()
+    finally:
+        lag = f"{t0 - sent:.1f}s" if sent else "-"
+        log(f"⏱ تأخیر دریافت: {lag} | پردازش: {time.time() - t0:.1f}s")
+
+
+POLL_TIMEOUT = int(os.getenv("POLL_TIMEOUT", "1"))
 
 
 def get_updates(offset):
-    params = {"timeout": 25}
+    params = {"timeout": POLL_TIMEOUT}
     if offset:
         params["offset"] = offset
     try:
