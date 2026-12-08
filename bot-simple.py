@@ -3,7 +3,7 @@
 ربات فروش ساده (سروش پلاس)
 --------------------------------------------------
 - فقط یک نوع کانفیگ: X-Ray
-- شارژ کیف پول فقط کارت‌به‌کارت (ارسال عکس رسید + تایید ادمین)
+- شارژ کیف پول: ⚡ کارت‌به‌کارت فوری خودکار (mode2 فروشگاه covsl) + 🏦 کارت‌به‌کارت با رسید و تایید ادمین
 - دکمه‌های کاربر: تست رایگان | خرید | حساب من | شارژ کیف پول
 - پنل ادمین داخل خود ربات (دکمه‌ی «پنل ادمین» فقط برای ادمین نمایش داده می‌شه، یا دستور /admin)
 - پشتیبانی: کاربر پیام (تیکت) می‌فرسته، ادمین از داخل ربات پاسخ می‌ده یا تیکت رو می‌بنده
@@ -21,6 +21,11 @@
   CHANNEL_LINK         کانال پیش‌فرض عضویت اجباری (فقط وقتی از پنل هنوز کانالی ثبت نشده)
   GATE_SYNC_INTERVAL   هر چند ثانیه لیست اعضای کانال تازه بشه (پیش‌فرض 30)
   GATE_VERIFIED_DAYS   کاربرِ قبلاً‌تاییدشده تا چند روز در زمان قطعی اکانت رد می‌شه (پیش‌فرض 7)
+شارژ فوری (اختیاری؛ اگه تنظیم نشه فقط کارت‌به‌کارت با رسید فعاله):
+  SHOP_USERNAME + SHOP_PASSWORD   حساب مشتری ربات توی فروشگاه (پیشنهادی؛ توکن خودکار تمدید می‌شه)
+  SHOP_TOKEN                      یا به‌جاش توکن آماده (۳۰ روزه، دستی باید عوض بشه)
+  SHOP_HOST                       (پیش‌فرض skytunnel.covsl.shop)
+  SHOP_POLL_INTERVAL              هر چند ثانیه وضعیت پرداخت‌ها چک بشه (پیش‌فرض 20)
 نیازمندی اضافه: pip install spluspy
 
 نکته: جدول‌ها و کلیدهای settings همون‌هایی هستن که ربات قبلی استفاده می‌کرد
@@ -57,6 +62,11 @@ CONFIG_KEY = os.getenv("CONFIG_KEY", "").strip()
 TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "").strip()
 TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "").strip()
 ADMIN_IDS = {int(x) for x in re.findall(r"\d+", os.getenv("ADMIN_ID", "48985781"))}
+SHOP_HOST = os.getenv("SHOP_HOST", "skytunnel.covsl.shop").strip()
+SHOP_TOKEN = os.getenv("SHOP_TOKEN", "").strip()
+SHOP_USERNAME = os.getenv("SHOP_USERNAME", "").strip()
+SHOP_PASSWORD = os.getenv("SHOP_PASSWORD", "").strip()
+SHOP_POLL_INTERVAL = max(5, int(os.getenv("SHOP_POLL_INTERVAL", "20") or 20))
 
 _missing = [n for n, v in (("BOT_TOKEN", TOKEN), ("CONFIG_KEY", CONFIG_KEY),
                            ("TURSO_DATABASE_URL", TURSO_DATABASE_URL),
@@ -65,7 +75,7 @@ if _missing:
     raise SystemExit("این متغیرهای محیطی تنظیم نشدن: " + ", ".join(_missing))
 
 BASE_URL = "https://api.splus.ir/bot" + TOKEN
-_SECRETS = (TOKEN, CONFIG_KEY, TURSO_AUTH_TOKEN)
+_SECRETS = [TOKEN, CONFIG_KEY, TURSO_AUTH_TOKEN, SHOP_TOKEN, SHOP_PASSWORD]
 
 
 def log(*args):
@@ -178,6 +188,7 @@ def init_db():
         "ALTER TABLE user_configs ADD COLUMN status TEXT DEFAULT 'active'",
         "ALTER TABLE topup_requests ADD COLUMN method TEXT DEFAULT 'card'",
         "ALTER TABLE topup_requests ADD COLUMN receipt_file TEXT",
+        "ALTER TABLE topup_requests ADD COLUMN shop_id TEXT",
         "ALTER TABLE free_trials ADD COLUMN trial_count INTEGER DEFAULT 1",
         "ALTER TABLE free_trials ADD COLUMN last_at TEXT",
     ):
@@ -821,7 +832,314 @@ def parse_float(text):
     return float(t) if re.fullmatch(r"\d{1,9}(\.\d{1,4})?", t) else None
 
 
+# ---------------------------------------------------------------------------
+# شارژ فوری کارت‌به‌کارت (mode2) از طریق Shop API فروشگاه covsl
+# ---------------------------------------------------------------------------
+_shop_lock = threading.Lock()
+_alert_ts = {}
+_BAD_STATUSES = {"rejected": "rejected", "expired": "expired", "cancelled": "cancelled",
+                 "canceled": "cancelled", "failed": "rejected"}
+
+
+def shop_enabled():
+    return bool(SHOP_TOKEN or (SHOP_USERNAME and SHOP_PASSWORD))
+
+
+def _alert_admins(key, text, every=600):
+    """پیام هشدار به ادمین‌ها (هر کلید حداکثر هر `every` ثانیه یک بار تا اسپم نشه)."""
+    now = time.time()
+    if now - _alert_ts.get(key, 0) < every:
+        return
+    _alert_ts[key] = now
+    for a in ADMIN_IDS:
+        send(a, text, parse_mode=None)
+
+
+def _dig(obj, names, depth=0):
+    """اولین مقدار غیرخالی یکی از کلیدهای names رو توی JSON تودرتو پیدا می‌کنه."""
+    if depth > 3:
+        return None
+    if isinstance(obj, dict):
+        for n in names:
+            v = obj.get(n)
+            if v is not None and v != "" and v != [] and v != {}:
+                return v
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                r = _dig(v, names, depth + 1)
+                if r is not None:
+                    return r
+    elif isinstance(obj, list):
+        for v in obj[:5]:
+            r = _dig(v, names, depth + 1)
+            if r is not None:
+                return r
+    return None
+
+
+def _to_int(v):
+    try:
+        return int(float(str(v).translate(_DIGITS).replace(",", "").strip()))
+    except Exception:
+        return None
+
+
+def _mins_left(iso):
+    try:
+        dt = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+        return int((dt - datetime.now(dt.tzinfo)).total_seconds() // 60)
+    except Exception:
+        return None
+
+
+def _age_hours(created_iso):
+    try:
+        return (datetime.now() - datetime.fromisoformat(str(created_iso))).total_seconds() / 3600
+    except Exception:
+        return 0
+
+
+def shop_login():
+    """با username/password لاگین می‌کنه و توکن رو نگه می‌داره. True اگه موفق بود."""
+    global SHOP_TOKEN
+    if not (SHOP_USERNAME and SHOP_PASSWORD):
+        return False
+    t0 = time.time()
+    try:
+        r = SESSION.post(f"https://{SHOP_HOST}/api/shopweb/login",
+                         headers={"X-Storefront-Host": SHOP_HOST},
+                         json={"username": SHOP_USERNAME, "password": SHOP_PASSWORD}, timeout=(10, 40))
+        j = r.json()
+    except Exception as e:
+        log(f"⚠️ shop login ({time.time() - t0:.1f}s):", type(e).__name__)
+        return False
+    tok = j.get("token") if isinstance(j, dict) else None
+    if not tok:
+        log("⚠️ shop login ناموفق:", r.status_code, str(j)[:200])
+        return False
+    SHOP_TOKEN = tok
+    _SECRETS.append(tok)
+    log(f"✅ shop login ({time.time() - t0:.1f}s)")
+    return True
+
+
+def shop_call(method, path, body=None, timeout=(10, 45)):
+    """درخواست به Shop API. خروجی: (status_code, dict). خطای شبکه → (0, {'error':..., 'message':...})."""
+    if not SHOP_TOKEN and not shop_login():
+        return 0, {"error": "no_token", "message": "توکن فروشگاه تنظیم نشده یا لاگین ناموفق بود"}
+    url = f"https://{SHOP_HOST}/api/shopweb{path}"
+    for attempt in (1, 2):
+        headers = {"X-Storefront-Host": SHOP_HOST, "Content-Type": "application/json",
+                   "Authorization": "Bearer " + SHOP_TOKEN}
+        t0 = time.time()
+        try:
+            r = SESSION.request(method, url, headers=headers, json=body, timeout=timeout)
+        except Exception as e:
+            log(f"⚠️ shop {method} {path} ({time.time() - t0:.1f}s):", type(e).__name__)
+            return 0, {"error": type(e).__name__, "message": str(e)[:200]}
+        try:
+            j = r.json()
+        except Exception:
+            j = {"raw": (r.text or "")[:300]}
+        log(f"🛒 shop {method} {path} → {r.status_code} ({time.time() - t0:.1f}s)")
+        if r.status_code == 401 and attempt == 1 and SHOP_USERNAME and SHOP_PASSWORD:
+            with _shop_lock:
+                shop_login()
+            continue
+        return r.status_code, (j if isinstance(j, dict) else {"data": j})
+    return 0, {"error": "unauthorized"}
+
+
+@retry
+def claim_topup_from(req_id, from_status, new_status):
+    """درخواست رو اتمیک از from_status به new_status می‌بره (جلوی شارژ دوباره/همزمان). (user_id, amount) یا None."""
+    conn = get_conn()
+    c = conn.cursor()
+    try:
+        c.execute("UPDATE topup_requests SET status=? WHERE id=? AND status=? RETURNING user_id, amount",
+                  (new_status, req_id, from_status))
+        row = c.fetchone()
+    except Exception as e:
+        if "returning" not in str(e).lower() and "syntax" not in str(e).lower():
+            raise
+        c.execute("UPDATE topup_requests SET status=? WHERE id=? AND status=?", (new_status, req_id, from_status))
+        row = None
+        if (getattr(c, "rowcount", 0) or 0) > 0:
+            c.execute("SELECT user_id, amount FROM topup_requests WHERE id=?", (req_id,))
+            row = c.fetchone()
+    conn.commit()
+    return (int(row[0]), int(row[1])) if row else None
+
+
+def check_topup2(req_id):
+    """وضعیت یک شارژ فوری رو از فروشگاه می‌پرسه و اگه نهایی شده بود اعمال می‌کنه.
+    خروجی: 'approved' | 'closed' | 'wait' | 'error'"""
+    row = q("SELECT user_id, amount, status, shop_id, created_at FROM topup_requests WHERE id=?", (req_id,), fetch="one")
+    if not row or row[2] != "wait2" or not row[3]:
+        return "closed"
+    uid, amount, sid, created = int(row[0]), int(row[1]), str(row[3]), row[4]
+    code, j = shop_call("GET", f"/topup/{sid}", timeout=(8, 25))
+    st = _status_of(j) if code == 200 else ""
+    if code == 404 or (code != 200 and _age_hours(created) > 24):
+        st = "expired"
+    if st == "approved":
+        if not claim_topup_from(req_id, "wait2", "approved"):
+            return "closed"
+        try:
+            bal = wallet_add(uid, amount, f"topup_mode2#{req_id}")
+        except Exception as e:
+            log("⚠️ افزایش موجودی شارژ فوری ناموفق:", req_id, e)
+            q("UPDATE topup_requests SET status='wait2' WHERE id=?", (req_id,), write=True)
+            return "error"
+        send(uid, f"✅ پرداخت شما تایید و کیف پول شارژ شد.\n\n➕ مبلغ: {money(amount)} تومان\n"
+                  f"💼 موجودی جدید: {money(bal)} تومان", ikb([[btn("🛒 خرید", "buy"), btn("🏠 منو", "menu")]]))
+        for a in ADMIN_IDS:
+            send(a, f"⚡ شارژ فوری خودکار #{req_id}: {money(amount)} تومان برای {uid}", parse_mode=None)
+        return "approved"
+    if st in _BAD_STATUSES:
+        if not claim_topup_from(req_id, "wait2", _BAD_STATUSES[st]):
+            return "closed"
+        send(uid, f"⚠️ درخواست شارژ فوری شما به مبلغ {money(amount)} تومان انجام نشد ({st}).\n"
+                  "اگه پرداخت کردید با پشتیبانی تماس بگیرید.", ikb([[btn("💳 شارژ مجدد", "topup"), btn("🏠 منو", "menu")]]))
+        return "closed"
+    return "wait"
+
+
+def _status_of(j):
+    v = _dig(j, ("status", "state"))
+    return str(v).strip().lower() if v is not None else ""
+
+
+def shop_poll_loop():
+    """هر SHOP_POLL_INTERVAL ثانیه همه‌ی شارژهای فوریِ در انتظار رو از فروشگاه چک می‌کنه."""
+    log("🔁 پایش شارژهای فوری (mode2) شروع شد")
+    while True:
+        try:
+            rows = q("SELECT id FROM topup_requests WHERE status='wait2' ORDER BY id LIMIT 30", fetch="all") or []
+            for r in rows:
+                check_topup2(int(r[0]))
+        except Exception as e:
+            log("⚠️ shop_poll_loop:", repr(e))
+            reset_conn()
+        time.sleep(SHOP_POLL_INTERVAL)
+
+
 def action_topup(ctx):
+    if not shop_enabled():
+        return action_topup_card(ctx)
+    rows = [[btn("⚡ کارت‌به‌کارت فوری (خودکار)", "tp_m2")]]
+    if card_number():
+        rows.append([btn("🏦 کارت‌به‌کارت با رسید", "tp_m1")])
+    rows.append([btn("🏠 منو", "menu")])
+    ctx.show("💳 <b>شارژ کیف پول</b>\n\nروش پرداخت را انتخاب کنید:", ikb(rows))
+
+
+def action_topup_m2(ctx):
+    steps[ctx.chat_id] = {"step": "topup2_amount", "ts": time.time()}
+    ctx.show(f"⚡ <b>شارژ فوری کارت‌به‌کارت</b>\n\nمبلغ شارژ را به <b>تومان</b> بفرستید.\n"
+             f"حداقل: {money(min_topup())} تومان", ikb([[btn("❌ انصراف", "cancel")]]))
+
+
+def topup2_got_amount(ctx, text):
+    cancel_kb = ikb([[btn("❌ انصراف", "cancel")]])
+    amount = parse_int(text)
+    if amount is None:
+        return ctx.send("⚠️ فقط عدد بفرستید (مثلاً 50000).", cancel_kb)
+    if amount < min_topup():
+        return ctx.send(f"⚠️ حداقل مبلغ شارژ {money(min_topup())} تومان است.", cancel_kb)
+    if amount > MAX_TOPUP:
+        return ctx.send(f"⚠️ حداکثر مبلغ شارژ {money(MAX_TOPUP)} تومان است.", cancel_kb)
+    open_n = q("SELECT COUNT(*) FROM topup_requests WHERE user_id=? AND status='wait2'", (ctx.uid,), fetch="one")
+    if open_n and int(open_n[0]) >= 2:
+        steps.pop(ctx.chat_id, None)
+        return ctx.send("⚠️ شما دو درخواست شارژ فوریِ باز دارید. اول پرداختشون رو کامل کنید یا لغو کنید.",
+                        ikb([[btn("🏠 منو", "menu")]]))
+    ctx.send("⏳ در حال ساخت درخواست پرداخت... (ممکنه چند ثانیه طول بکشه)")
+    code, j = shop_call("POST", "/topup/mode2", {"amountToman": amount})
+    steps.pop(ctx.chat_id, None)
+    sid = _dig(j, ("topupId", "id", "_id")) if code == 200 and j.get("ok") else None
+    card = _dig(j, ("card", "cardNumber", "card_number", "cardNo", "pan")) if sid else None
+    if not sid or not card:
+        raw = json.dumps(j, ensure_ascii=False)[:600]
+        log("⚠️ پاسخ mode2 قابل استفاده نبود:", code, raw)
+        _alert_admins("m2err", f"⚠️ ساخت شارژ فوری (mode2) ناموفق بود یا شماره کارت نداشت.\nHTTP {code}\n{raw}")
+        msg = j.get("message") if code in (400, 409, 429) and isinstance(j.get("message"), str) else None
+        return ctx.send("⚠️ ساخت درخواست شارژ فوری الان ممکن نیست." + (f"\n{html.escape(msg)}" if msg else
+                        "\nچند دقیقه دیگه دوباره تلاش کنید یا از روش «کارت‌به‌کارت با رسید» استفاده کنید."),
+                        ikb([[btn("💳 شارژ کیف پول", "topup"), btn("🏠 منو", "menu")]]))
+    holder = _dig(j, ("holder", "cardHolder", "card_holder", "ownerName", "owner", "name"))
+    got = _to_int(_dig(j, ("amount", "amountToman", "exactAmount", "payAmount")))
+    pay = got or amount
+    credit = min(amount, got) if got else amount
+    expires = _dig(j, ("expiresAt", "expireAt", "expires"))
+    note = _dig(j, ("instructions", "note", "description"))
+    req_id = q("INSERT INTO topup_requests (user_id, amount, status, created_at, method, shop_id) "
+               "VALUES (?, ?, 'wait2', ?, 'mode2', ?)", (ctx.uid, credit, now_iso(), str(sid)), write=True)
+    lines = ["⚡ <b>شارژ فوری کارت‌به‌کارت</b>", "",
+             f"💰 <b>دقیقاً</b> این مبلغ را واریز کنید: <b>{money(pay)}</b> تومان",
+             f"💳 شماره کارت:\n<code>{html.escape(str(card))}</code>"]
+    if holder:
+        lines.append(f"👤 به نام: {html.escape(str(holder))}")
+    mins = _mins_left(expires) if expires else None
+    if mins is not None and mins > 0:
+        lines.append(f"⏳ مهلت پرداخت: حدود {mins} دقیقه" if mins < 120 else f"⏳ مهلت پرداخت: حدود {mins // 60} ساعت")
+    if note:
+        lines.append(f"\nℹ️ {html.escape(str(note))}")
+    lines.append("\nبعد از واریز، پرداخت خودکار بررسی و کیف پول شارژ می‌شه (معمولاً چند دقیقه). "
+                 "می‌تونید دکمه‌ی «بررسی پرداخت» رو هم بزنید.")
+    ctx.send("\n".join(lines), ikb([[btn("🔄 بررسی پرداخت", f"tp2chk:{req_id}")],
+                                     [btn("❌ لغو درخواست", f"tp2can:{req_id}"), btn("🏠 منو", "menu")]]))
+
+
+def _topup2_owned(ctx, rid):
+    row = q("SELECT user_id, status FROM topup_requests WHERE id=?", (rid,), fetch="one") if rid else None
+    return bool(row and int(row[0]) == ctx.uid and row[1] == "wait2")
+
+
+def topup2_check_btn(ctx, rid):
+    if not _topup2_owned(ctx, rid):
+        return ctx.send("ℹ️ این درخواست دیگه باز نیست.", ikb([[btn("🏠 منو", "menu")]]))
+    res = check_topup2(rid)
+    if res == "wait":
+        ctx.send("⏳ هنوز پرداختی برای این درخواست تایید نشده. چند دقیقه بعد دوباره بزنید.",
+                 ikb([[btn("🔄 بررسی پرداخت", f"tp2chk:{rid}")], [btn("🏠 منو", "menu")]]))
+    elif res == "error":
+        ctx.send("⚠️ بررسی انجام نشد؛ کمی بعد دوباره تلاش کنید.", ikb([[btn("🔄 بررسی پرداخت", f"tp2chk:{rid}")]]))
+
+
+def topup2_cancel(ctx, rid):
+    if not _topup2_owned(ctx, rid):
+        return ctx.send("ℹ️ این درخواست دیگه باز نیست.", ikb([[btn("🏠 منو", "menu")]]))
+    if check_topup2(rid) != "wait":          # شاید همین الان پرداخت شده؛ اول وضعیت واقعی رو اعمال می‌کنیم
+        return
+    sid = q("SELECT shop_id FROM topup_requests WHERE id=?", (rid,), fetch="one")
+    code, j = shop_call("POST", "/topup/cancel", {"topupId": str(sid[0])}, timeout=(8, 25))
+    if code != 200:
+        log("⚠️ لغو در فروشگاه ناموفق:", code, json.dumps(j, ensure_ascii=False)[:300])
+        return ctx.send("⚠️ لغو انجام نشد. اگه پرداخت نکردید، درخواست خودش منقضی می‌شه.",
+                        ikb([[btn("🏠 منو", "menu")]]))
+    claim_topup_from(rid, "wait2", "cancelled")
+    ctx.send("❌ درخواست شارژ فوری لغو شد.", ikb([[btn("💳 شارژ کیف پول", "topup"), btn("🏠 منو", "menu")]]))
+
+
+def admin_shoptest(ctx):
+    """/shoptest (فقط ادمین): اتصال به فروشگاه رو از همین سرور تست می‌کنه، بدون ساخت درخواست شارژ."""
+    if not shop_enabled():
+        return ctx.send("⚠️ SHOP_TOKEN یا SHOP_USERNAME/SHOP_PASSWORD تنظیم نشده.")
+    t0 = time.time()
+    c1, j1 = shop_call("GET", "/storefront", timeout=(10, 30))
+    t1 = time.time() - t0
+    m2 = ((j1.get("payments") or {}).get("mode2") or {}).get("enabled") if c1 == 200 else None
+    t0 = time.time()
+    c2, j2 = shop_call("GET", "/me", timeout=(10, 30))
+    t2 = time.time() - t0
+    bal = (j2.get("me") or {}).get("walletToman") if c2 == 200 else None
+    ctx.send(f"🛒 تست اتصال به {SHOP_HOST}\n\n/storefront → HTTP {c1} ({t1:.1f}s) | mode2 فعال: {m2}\n"
+             f"/me → HTTP {c2} ({t2:.1f}s) | موجودی حساب فروشگاه: {bal}\n"
+             + ("" if c1 == 200 and c2 == 200 else f"\nخطا: {html.escape(json.dumps(j2 if c1 == 200 else j1, ensure_ascii=False)[:300])}"))
+
+
+def action_topup_card(ctx):
     if not card_number():
         ctx.show("⚠️ شماره کارت هنوز تنظیم نشده. لطفاً بعداً تلاش کنید.", ikb([[btn("🏠 منو", "menu")]]))
         return
@@ -2405,6 +2723,14 @@ def handle_callback(cb):
         return action_support_start(ctx)
     if data == "topup":
         return action_topup(ctx)
+    if data == "tp_m1":
+        return action_topup_card(ctx)
+    if data == "tp_m2":
+        return action_topup_m2(ctx) if shop_enabled() else action_topup_card(ctx)
+    if data.startswith("tp2chk:"):
+        return topup2_check_btn(ctx, parse_int(data.split(":", 1)[1]))
+    if data.startswith("tp2can:"):
+        return topup2_cancel(ctx, parse_int(data.split(":", 1)[1]))
     if data.startswith("bg:"):
         g = parse_gb_option(data[3:])
         return buy_confirm(ctx, g) if g else action_buy(ctx)
@@ -2439,6 +2765,8 @@ def handle_message(msg):
         return show_menu(ctx)
     if text.startswith("/admin") and is_admin(uid):
         return adm_home(ctx)
+    if text.startswith("/shoptest") and is_admin(uid):
+        return admin_shoptest(ctx)
     if text.startswith("/support"):
         steps.pop(chat_id, None)
         return action_support_start(ctx)
@@ -2472,6 +2800,8 @@ def handle_message(msg):
         return support_got_message(ctx, text)
     if step == "topup_amount":
         return topup_got_amount(ctx, text)
+    if step == "topup2_amount":
+        return topup2_got_amount(ctx, text)
     if step == "topup_receipt":
         if photos:
             return topup_got_receipt(ctx, photos[-1]["file_id"])
@@ -2537,6 +2867,10 @@ def main():
     except Exception as e:
         log("⚠️ g_boot_restore:", repr(e))
     threading.Thread(target=gate_reconnect_watcher, daemon=True).start()
+    if shop_enabled():
+        threading.Thread(target=shop_poll_loop, daemon=True).start()
+    else:
+        log("ℹ️ SHOP_* تنظیم نشده؛ شارژ فوری (mode2) غیرفعاله")
     last_id = 0
     while True:
         try:
