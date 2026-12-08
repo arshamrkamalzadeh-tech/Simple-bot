@@ -1027,9 +1027,9 @@ def shop_poll_loop():
 def action_topup(ctx):
     if not shop_enabled():
         return action_topup_card(ctx)
-    rows = [[btn("⚡ کارت‌به‌کارت فوری (خودکار)", "tp_m2")]]
+    rows = [[btn("⚡ کارت‌به‌کارت فوری (خودکار)", "tm2")]]
     if card_number():
-        rows.append([btn("🏦 کارت‌به‌کارت با رسید", "tp_m1")])
+        rows.append([btn("🏦 کارت‌به‌کارت با رسید", "tm1")])
     rows.append([btn("🏠 منو", "menu")])
     ctx.show("💳 <b>شارژ کیف پول</b>\n\nروش پرداخت را انتخاب کنید:", ikb(rows))
 
@@ -2723,9 +2723,9 @@ def handle_callback(cb):
         return action_support_start(ctx)
     if data == "topup":
         return action_topup(ctx)
-    if data == "tp_m1":
+    if data == "tm1":
         return action_topup_card(ctx)
-    if data == "tp_m2":
+    if data == "tm2":
         return action_topup_m2(ctx) if shop_enabled() else action_topup_card(ctx)
     if data.startswith("tp2chk:"):
         return topup2_check_btn(ctx, parse_int(data.split(":", 1)[1]))
