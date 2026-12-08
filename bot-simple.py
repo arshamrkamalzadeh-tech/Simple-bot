@@ -912,7 +912,9 @@ def shop_enabled():
 
 
 def _shop_headers(auth=True):
-    h = {"X-Storefront-Host": SHOP_HOST, "Content-Type": "application/json"}
+    h = {"X-Storefront-Host": SHOP_HOST, "Content-Type": "application/json", "Accept": "application/json",
+         "Origin": f"https://{SHOP_HOST}", "Referer": f"https://{SHOP_HOST}/",
+         "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36"}
     if auth and _shop_state["token"]:
         h["Authorization"] = "Bearer " + _shop_state["token"]
     return h
@@ -939,6 +941,38 @@ def _shop_login():
         return True
     log("⚠️ لاگین فروشگاه ناموفق:", r.status_code, str(j)[:200])
     return False
+
+
+def shop_diag():
+    """یه بار موقع روشن شدن: مشخص می‌کنه ارتباط سرور ربات با فروشگاه کجا گیر می‌کنه (DNS / TCP / TLS / HTTP)."""
+    import socket, ssl
+    host = SHOP_HOST
+    try:
+        ips = sorted({a[4][0] for a in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)})
+        log("🔎 DNS فروشگاه:", host, "→", ", ".join(ips))
+    except Exception as e:
+        return log("🔎 DNS ناموفق:", repr(e))
+    t0 = time.time()
+    try:
+        sock = socket.create_connection((host, 443), timeout=10)
+        log(f"🔎 TCP وصل شد ({time.time() - t0:.1f}s)")
+    except Exception as e:
+        return log("🔎 TCP ناموفق:", repr(e))
+    t0 = time.time()
+    try:
+        sock.settimeout(15)
+        ss = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+        log(f"🔎 TLS ok ({time.time() - t0:.1f}s)", ss.version())
+        ss.close()
+    except Exception as e:
+        log(f"🔎 TLS ناموفق بعد از {time.time() - t0:.1f}s:", repr(e))
+        return
+    t0 = time.time()
+    try:
+        r = requests.get(f"https://{host}/api/shopweb/storefront", headers=_shop_headers(False), timeout=(10, 30))
+        log(f"🔎 HTTP storefront: {r.status_code} در {time.time() - t0:.1f}s | {r.text[:150]!r}")
+    except Exception as e:
+        log(f"🔎 HTTP storefront ناموفق بعد از {time.time() - t0:.1f}s:", repr(e))
 
 
 def shop_call(method, path, payload=None):
@@ -2867,6 +2901,7 @@ def main():
     threading.Thread(target=gate_reconnect_watcher, daemon=True).start()
     if shop_enabled():
         threading.Thread(target=m2_poll_loop, daemon=True).start()
+        threading.Thread(target=shop_diag, daemon=True).start()
         log("✅ شارژ فوری (topup/mode2) فعاله:", SHOP_HOST)
     last_id = 0
     while True:
