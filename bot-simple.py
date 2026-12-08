@@ -3,7 +3,7 @@
 ربات فروش ساده (سروش پلاس)
 --------------------------------------------------
 - فقط یک نوع کانفیگ: X-Ray
-- شارژ کیف پول: کارت‌به‌کارت (ارسال عکس رسید + تایید ادمین) و درگاه آنلاین (خودکار، از API فروشگاه covsl)
+- شارژ کیف پول: کارت‌به‌کارت (ارسال عکس رسید + تایید ادمین) و کارت‌به‌کارت فوری/خودکار (topup/mode2 از API فروشگاه covsl)
 - دکمه‌های کاربر: تست رایگان | خرید | حساب من | شارژ کیف پول
 - پنل ادمین داخل خود ربات (دکمه‌ی «پنل ادمین» فقط برای ادمین نمایش داده می‌شه، یا دستور /admin)
 - پشتیبانی: کاربر پیام (تیکت) می‌فرسته، ادمین از داخل ربات پاسخ می‌ده یا تیکت رو می‌بنده
@@ -21,7 +21,7 @@
   CHANNEL_LINK         کانال پیش‌فرض عضویت اجباری (فقط وقتی از پنل هنوز کانالی ثبت نشده)
   GATE_SYNC_INTERVAL   هر چند ثانیه لیست اعضای کانال تازه بشه (پیش‌فرض 30)
   GATE_VERIFIED_DAYS   کاربرِ قبلاً‌تاییدشده تا چند روز در زمان قطعی اکانت رد می‌شه (پیش‌فرض 7)
-  شارژ با درگاه آنلاین (فروشگاه covsl) — اگر ست نشن، فقط کارت‌به‌کارت فعاله:
+  شارژ فوری خودکار (فروشگاه covsl، topup/mode2) — اگر ست نشن، فقط کارت‌به‌کارت فعاله:
   SHOP_HOST            هاست فروشگاه (پیش‌فرض skytunnel.covsl.shop)
   SHOP_USERNAME / SHOP_PASSWORD   حساب مشتریِ مخصوص ربات توی فروشگاه (لاگین خودکار، توکن ۳۰ روزه تمدید می‌شه)
   SHOP_TOKEN           (جایگزین) توکن آماده‌ی مشتری
@@ -832,9 +832,9 @@ def parse_float(text):
 
 def action_topup(ctx):
     if shop_enabled():
-        rows = [[btn("💳 پرداخت آنلاین (درگاه بانکی)", "gw_start")]]
+        rows = [[btn("⚡ کارت‌به‌کارت فوری (خودکار)", "m2_start")]]
         if card_number():
-            rows.append([btn("🏦 کارت‌به‌کارت (رسید + تایید ادمین)", "gw_card")])
+            rows.append([btn("🏦 کارت‌به‌کارت با رسید (تایید ادمین)", "m2_card")])
         rows.append([btn("🏠 منو", "menu")])
         ctx.show("💰 <b>شارژ کیف پول</b>\n\nروش پرداخت را انتخاب کنید:", ikb(rows))
         return
@@ -898,13 +898,13 @@ def topup_got_receipt(ctx, file_id):
 
 
 # ---------------------------------------------------------------------------
-# شارژ با درگاه آنلاین (API فروشگاه covsl: /topup/gateway)
+# شارژ فوری خودکار (API فروشگاه covsl: /topup/mode2 — کارت پلتفرم، تایید خودکار)
 # ---------------------------------------------------------------------------
 _shop_lock = threading.Lock()
 _shop_state = {"token": SHOP_TOKEN}
-GW_MAX_OPEN = 3            # حداکثر لینک پرداخت بازِ هر کاربر
-GW_TTL_SEC = 24 * 3600     # بعد از این مدت اگه تایید نشد، منقضی حساب می‌شه
-GW_POLL_SEC = 20
+M2_MAX_OPEN = 3            # حداکثر لینک پرداخت بازِ هر کاربر
+M2_TTL_SEC = 24 * 3600     # بعد از این مدت اگه تایید نشد، منقضی حساب می‌شه
+M2_POLL_SEC = 20
 
 
 def shop_enabled():
@@ -921,9 +921,18 @@ def _shop_headers(auth=True):
 def _shop_login():
     if not (SHOP_USERNAME and SHOP_PASSWORD):
         return False
-    r = requests.post(f"https://{SHOP_HOST}/api/shopweb/login", headers=_shop_headers(False),
-                      json={"username": SHOP_USERNAME, "password": SHOP_PASSWORD}, timeout=20)
-    j = r.json()
+    t0 = time.time()
+    try:
+        r = requests.post(f"https://{SHOP_HOST}/api/shopweb/login", headers=_shop_headers(False),
+                          json={"username": SHOP_USERNAME, "password": SHOP_PASSWORD}, timeout=(10, 60))
+    except Exception as e:
+        log(f"⚠️ لاگین فروشگاه: خطای شبکه بعد از {time.time() - t0:.1f}s:", repr(e))
+        raise
+    try:
+        j = r.json()
+    except Exception:
+        j = {}
+    log(f"ℹ️ لاگین فروشگاه: HTTP {r.status_code} در {time.time() - t0:.1f}s")
     tok = j.get("token") if isinstance(j, dict) else None
     if tok:
         _shop_state["token"] = tok
@@ -939,7 +948,13 @@ def shop_call(method, path, payload=None):
         if not _shop_state["token"]:
             _shop_login()
     for attempt in (0, 1):
-        r = requests.request(method, url, headers=_shop_headers(), json=payload, timeout=25)
+        t0 = time.time()
+        try:
+            r = requests.request(method, url, headers=_shop_headers(), json=payload, timeout=(10, 60))
+        except Exception as e:
+            log(f"⚠️ فروشگاه {method} {path}: خطای شبکه بعد از {time.time() - t0:.1f}s:", repr(e))
+            raise
+        log(f"ℹ️ فروشگاه {method} {path}: HTTP {r.status_code} در {time.time() - t0:.1f}s")
         if r.status_code == 401 and attempt == 0:
             with _shop_lock:
                 if not _shop_login():
@@ -965,12 +980,20 @@ def _walk(obj):
 
 
 def _find_pay_url(j):
-    for key in ("paymentUrl", "payUrl", "payment_url", "gatewayUrl", "url", "link", "payLink", "redirectUrl", "redirect"):
+    for key in ("paymentUrl", "payUrl", "payment_url", "mode2Url", "url", "link", "payLink", "redirectUrl", "redirect"):
         for k, v in _walk(j):
             if k == key and isinstance(v, str) and v.startswith("http"):
                 return v
     m = re.search(r"https?://[^\s\"'<>]+", json.dumps(j, ensure_ascii=False))
     return m.group(0).replace("\\/", "/") if m else None
+
+
+def _find_first(j, keys, types=(str, int, float)):
+    for key in keys:
+        for k, v in _walk(j):
+            if k == key and v not in (None, "") and isinstance(v, types) and not isinstance(v, bool):
+                return v
+    return None
 
 
 def _find_topup_id(j):
@@ -995,20 +1018,20 @@ def _find_amount(j):
     return None
 
 
-def gw_open_count(uid):
-    row = q("SELECT COUNT(*) FROM topup_requests WHERE user_id=? AND method='gateway' AND status='gw_wait'",
+def m2_open_count(uid):
+    row = q("SELECT COUNT(*) FROM topup_requests WHERE user_id=? AND method='mode2' AND status='m2_wait'",
             (uid,), fetch="one")
     return int(row[0]) if row else 0
 
 
-def action_topup_gateway(ctx):
-    steps[ctx.chat_id] = {"step": "gw_amount", "ts": time.time()}
+def action_topup_mode2(ctx):
+    steps[ctx.chat_id] = {"step": "m2_amount", "ts": time.time()}
     ctx.show(f"💳 <b>شارژ آنلاین کیف پول</b>\n\nمبلغ شارژ را به <b>تومان</b> بفرستید.\n"
              f"حداقل: {money(min_topup())} تومان",
              ikb([[btn("❌ انصراف", "cancel")]]))
 
 
-def gw_got_amount(ctx, text):
+def m2_got_amount(ctx, text):
     amount = parse_int(text)
     back = ikb([[btn("❌ انصراف", "cancel")]])
     if amount is None:
@@ -1017,63 +1040,88 @@ def gw_got_amount(ctx, text):
         return ctx.send(f"⚠️ حداقل مبلغ شارژ {money(min_topup())} تومان است.", back)
     if amount > MAX_TOPUP:
         return ctx.send(f"⚠️ حداکثر مبلغ شارژ {money(MAX_TOPUP)} تومان است.", back)
-    if gw_open_count(ctx.uid) >= GW_MAX_OPEN:
+    if m2_open_count(ctx.uid) >= M2_MAX_OPEN:
         steps.pop(ctx.chat_id, None)
         return ctx.send("⚠️ چند لینک پرداخت باز دارید. اول آن‌ها را پرداخت یا لغو کنید.",
                         ikb([[btn("🏠 منو", "menu")]]))
     steps.pop(ctx.chat_id, None)
     req_id = q("INSERT INTO topup_requests (user_id, amount, status, created_at, method) "
-               "VALUES (?, ?, 'gw_new', ?, 'gateway')", (ctx.uid, amount, now_iso()), write=True)
+               "VALUES (?, ?, 'm2_new', ?, 'mode2')", (ctx.uid, amount, now_iso()), write=True)
     try:
-        code, j = shop_call("POST", "/topup/gateway", {"amountToman": amount})
+        code, j = shop_call("POST", "/topup/mode2", {"amountToman": amount})
     except Exception as e:
-        log("⚠️ gateway create:", repr(e))
+        log("⚠️ mode2 create:", repr(e))
         code, j = 0, {}
-    url = _find_pay_url(j) if code == 200 else None
-    ext = _find_topup_id(j) if code == 200 else None
-    if not url or not ext or j.get("ok") is False:
-        q("UPDATE topup_requests SET status='gw_fail' WHERE id=?", (req_id,), write=True)
-        log("⚠️ gateway پاسخ نامعتبر:", code, str(j)[:300])
-        return ctx.send("⚠️ ساخت لینک پرداخت ناموفق بود. چند دقیقه بعد دوباره تلاش کنید یا کارت‌به‌کارت را بزنید.",
+    ok = code == 200 and isinstance(j, dict) and j.get("ok") is not False
+    ext = _find_topup_id(j) if ok else None
+    card = _find_first(j, ("card", "cardNumber", "cardNo")) if ok else None
+    url = _find_pay_url(j) if ok else None
+    if not ext or not (card or url):
+        q("UPDATE topup_requests SET status='m2_fail' WHERE id=?", (req_id,), write=True)
+        log("⚠️ mode2 پاسخ نامعتبر:", code, str(j)[:500])
+        err = j.get("error") or j.get("message") if isinstance(j, dict) else None
+        extra = f"\n\n<code>{html.escape(str(err)[:200])}</code>" if err else ""
+        return ctx.send("⚠️ ساخت درخواست شارژ ناموفق بود. چند دقیقه بعد دوباره تلاش کنید یا کارت‌به‌کارت با رسید را بزنید." + extra,
                         ikb([[btn("💳 دوباره", "topup"), btn("🏠 منو", "menu")]]))
-    q("UPDATE topup_requests SET status='gw_wait', ext_id=? WHERE id=?", (ext, req_id), write=True)
-    ctx.send(f"💳 <b>لینک پرداخت آنلاین</b>\n\n💰 مبلغ: <b>{money(amount)}</b> تومان\n\n"
-             f"👉 {html.escape(url)}\n\n"
-             "بعد از پرداخت موفق، موجودی خودکار شارژ می‌شود (معمولاً کمتر از یک دقیقه). "
-             "اگه پیام تایید نیومد، دکمه‌ی «بررسی پرداخت» را بزنید.",
-             ikb([[btn("🔄 بررسی پرداخت", f"gw_chk:{req_id}")],
-                  [btn("🗑 لغو", f"gw_x:{req_id}"), btn("🏠 منو", "menu")]]))
+    q("UPDATE topup_requests SET status='m2_wait', ext_id=? WHERE id=?", (ext, req_id), write=True)
+    exact = _find_first(j, ("exactAmountToman", "exactAmount", "amountToman", "amount"), (int, float))
+    exact = int(exact) if exact else amount
+    holder = _find_first(j, ("holder", "cardHolder", "owner"))
+    instr = _find_first(j, ("instructions", "note"), (str,))
+    exp = _find_first(j, ("expiresAt",), (str,))
+    lines = ["⚡ <b>شارژ فوری کیف پول</b>", "",
+             f"💰 مبلغ دقیق پرداخت: <b>{money(exact)}</b> تومان",
+             "⚠️ <b>دقیقاً همین مبلغ</b> را واریز کنید (حتی کمتر/بیشتر چند تومان، شارژ خودکار انجام نمی‌شود)."]
+    if card:
+        lines += ["", f"💳 شماره کارت:\n<code>{html.escape(str(card))}</code>"]
+    if holder:
+        lines.append(f"👤 به نام: {html.escape(str(holder))}")
+    if url and not card:
+        lines += ["", f"👉 {html.escape(url)}"]
+    if instr:
+        lines += ["", html.escape(str(instr))]
+    if exp:
+        try:
+            e_utc = datetime.fromisoformat(exp.replace("Z", "+00:00")).replace(tzinfo=None)
+            e_ir = e_utc + timedelta(hours=3, minutes=30)
+            lines.append(f"⏳ مهلت: {jdate(e_ir)} ساعت {e_ir:%H:%M}")
+        except Exception:
+            pass
+    lines += ["", "بعد از واریز، موجودی خودکار شارژ می‌شود (معمولاً چند دقیقه). رسید لازم نیست."]
+    ctx.send("\n".join(lines),
+             ikb([[btn("🔄 بررسی پرداخت", f"m2_chk:{req_id}")],
+                  [btn("🗑 لغو", f"m2_x:{req_id}"), btn("🏠 منو", "menu")]]))
 
 
-def gw_check(req_id, notify=True):
-    """وضعیت یک درخواست درگاه رو از فروشگاه می‌گیره و در صورت پرداخت، موجودی رو (فقط یک بار) شارژ می‌کنه.
+def m2_check(req_id, notify=True):
+    """وضعیت یک درخواست mode2 رو از فروشگاه می‌گیره و در صورت پرداخت، موجودی رو (فقط یک بار) شارژ می‌کنه.
     برمی‌گردونه: 'paid' | 'wait' | 'dead' | 'err' | 'none'."""
     row = q("SELECT user_id, amount, status, ext_id, created_at FROM topup_requests "
-            "WHERE id=? AND method='gateway'", (req_id,), fetch="one")
+            "WHERE id=? AND method='mode2'", (req_id,), fetch="one")
     if not row:
         return "none"
     user_id, amount, status, ext, created = int(row[0]), int(row[1]), row[2], row[3], row[4]
-    if status != "gw_wait" or not ext:
+    if status != "m2_wait" or not ext:
         return "paid" if status == "approved" else "dead"
     try:
         code, j = shop_call("GET", f"/topup/{ext}")
     except Exception as e:
-        log("⚠️ gateway status:", repr(e))
+        log("⚠️ mode2 status:", repr(e))
         return "err"
     st = _find_status(j) if code == 200 else None
     if st == "approved":
         api_amt = _find_amount(j)
         pay = min(amount, api_amt) if api_amt else amount
         if api_amt and api_amt != amount:
-            log(f"⚠️ مبلغ درگاه #{req_id} با درخواست فرق داره: {api_amt} != {amount}")
-        got = claim_topup(req_id, "approved", from_status="gw_wait")
+            log(f"⚠️ مبلغ mode2 #{req_id} با درخواست فرق داره: {api_amt} != {amount}")
+        got = claim_topup(req_id, "approved", from_status="m2_wait")
         if not got:
             return "paid"          # همزمان یه ترد دیگه شارژش کرد
         try:
-            bal = wallet_add(user_id, pay, f"topup_gateway#{req_id}")
+            bal = wallet_add(user_id, pay, f"topup_mode2#{req_id}")
         except Exception as e:
-            log("⚠️ شارژ بعد از پرداخت درگاه ناموفق:", req_id, e)
-            q("UPDATE topup_requests SET status='gw_wait' WHERE id=?", (req_id,), write=True)
+            log("⚠️ شارژ بعد از پرداخت mode2 ناموفق:", req_id, e)
+            q("UPDATE topup_requests SET status='m2_wait' WHERE id=?", (req_id,), write=True)
             return "err"
         if notify:
             send(user_id, f"✅ پرداخت شما تایید شد.\n\n➕ مبلغ: {money(pay)} تومان\n💼 موجودی جدید: {money(bal)} تومان",
@@ -1082,7 +1130,7 @@ def gw_check(req_id, notify=True):
                 send(a, f"💳 شارژ آنلاین #{req_id} — کاربر <code>{user_id}</code> — {money(pay)} تومان")
         return "paid"
     if st in ("rejected", "expired", "cancelled", "canceled"):
-        if claim_topup(req_id, "gw_" + st[:3], from_status="gw_wait") and notify:
+        if claim_topup(req_id, "m2_" + st[:3], from_status="m2_wait") and notify:
             send(user_id, "❌ این پرداخت انجام/تایید نشد (لغو یا منقضی شد). اگه پول کسر شده با پشتیبانی تماس بگیرید.",
                  ikb([[btn("💳 دوباره", "topup"), btn("🏠 منو", "menu")]]))
         return "dead"
@@ -1090,54 +1138,54 @@ def gw_check(req_id, notify=True):
         age = (datetime.now() - datetime.fromisoformat(created)).total_seconds()
     except Exception:
         age = 0
-    if age > GW_TTL_SEC:
-        claim_topup(req_id, "gw_exp", from_status="gw_wait")
+    if age > M2_TTL_SEC:
+        claim_topup(req_id, "m2_exp", from_status="m2_wait")
         return "dead"
     return "wait"
 
 
-def gw_poll_loop():
+def m2_poll_loop():
     while True:
         try:
             if shop_enabled():
-                rows = q("SELECT id FROM topup_requests WHERE method='gateway' AND status='gw_wait' "
+                rows = q("SELECT id FROM topup_requests WHERE method='mode2' AND status='m2_wait' "
                          "ORDER BY id LIMIT 50", fetch="all") or []
                 for r in rows:
-                    gw_check(int(r[0]))
+                    m2_check(int(r[0]))
                     time.sleep(0.3)
         except Exception as e:
-            log("⚠️ gw_poll_loop:", repr(e))
-        time.sleep(GW_POLL_SEC)
+            log("⚠️ m2_poll_loop:", repr(e))
+        time.sleep(M2_POLL_SEC)
 
 
-def gw_user_check(ctx, req_id):
-    owner = q("SELECT user_id FROM topup_requests WHERE id=? AND method='gateway'", (req_id,), fetch="one")
+def m2_user_check(ctx, req_id):
+    owner = q("SELECT user_id FROM topup_requests WHERE id=? AND method='mode2'", (req_id,), fetch="one")
     if not owner or int(owner[0]) != ctx.uid:
         return
-    r = gw_check(req_id, notify=True)
+    r = m2_check(req_id, notify=True)
     if r == "wait":
         ctx.send("⏳ هنوز پرداختی ثبت نشده. بعد از پرداخت دوباره بررسی کنید.",
-                 ikb([[btn("🔄 بررسی پرداخت", f"gw_chk:{req_id}")], [btn("🏠 منو", "menu")]]))
+                 ikb([[btn("🔄 بررسی پرداخت", f"m2_chk:{req_id}")], [btn("🏠 منو", "menu")]]))
     elif r == "err":
         ctx.send("⚠️ فعلاً نتونستم وضعیت را بگیرم؛ چند لحظه بعد دوباره بزنید.",
-                 ikb([[btn("🔄 بررسی پرداخت", f"gw_chk:{req_id}")]]))
+                 ikb([[btn("🔄 بررسی پرداخت", f"m2_chk:{req_id}")]]))
     elif r == "paid":
         pass   # پیام تایید قبلاً فرستاده شده
 
 
-def gw_user_cancel(ctx, req_id):
-    row = q("SELECT user_id, ext_id FROM topup_requests WHERE id=? AND method='gateway'", (req_id,), fetch="one")
+def m2_user_cancel(ctx, req_id):
+    row = q("SELECT user_id, ext_id FROM topup_requests WHERE id=? AND method='mode2'", (req_id,), fetch="one")
     if not row or int(row[0]) != ctx.uid:
         return
     # قبل از لغو یه بار چک می‌کنیم که پرداخت شده نباشه
-    if gw_check(req_id, notify=True) == "paid":
+    if m2_check(req_id, notify=True) == "paid":
         return
-    if not claim_topup(req_id, "gw_can", from_status="gw_wait"):
+    if not claim_topup(req_id, "m2_can", from_status="m2_wait"):
         return ctx.send("ℹ️ این درخواست دیگه فعال نیست.", ikb([[btn("🏠 منو", "menu")]]))
     try:
         shop_call("POST", "/topup/cancel", {"topupId": row[1]})
     except Exception as e:
-        log("⚠️ gateway cancel:", repr(e))
+        log("⚠️ mode2 cancel:", repr(e))
     ctx.send("🗑 لینک پرداخت لغو شد.", ikb([[btn("💳 شارژ", "topup"), btn("🏠 منو", "menu")]]))
 
 
@@ -2669,19 +2717,19 @@ def handle_callback(cb):
         return action_support_start(ctx)
     if data == "topup":
         return action_topup(ctx)
-    if data == "gw_card":
+    if data == "m2_card":
         return action_topup_card(ctx)
-    if data == "gw_start":
+    if data == "m2_start":
         if not shop_enabled():
             return action_topup_card(ctx)
-        return action_topup_gateway(ctx)
-    if data.startswith(("gw_chk:", "gw_x:")):
+        return action_topup_mode2(ctx)
+    if data.startswith(("m2_chk:", "m2_x:")):
         rid = parse_int(data.split(":", 1)[1])
         if rid:
-            if data.startswith("gw_chk:"):
-                BG.submit(gw_user_check, ctx, rid)
+            if data.startswith("m2_chk:"):
+                BG.submit(m2_user_check, ctx, rid)
             else:
-                BG.submit(gw_user_cancel, ctx, rid)
+                BG.submit(m2_user_cancel, ctx, rid)
         return
     if data.startswith("bg:"):
         g = parse_gb_option(data[3:])
@@ -2750,8 +2798,8 @@ def handle_message(msg):
         return support_got_message(ctx, text)
     if step == "topup_amount":
         return topup_got_amount(ctx, text)
-    if step == "gw_amount":
-        return gw_got_amount(ctx, text)
+    if step == "m2_amount":
+        return m2_got_amount(ctx, text)
     if step == "topup_receipt":
         if photos:
             return topup_got_receipt(ctx, photos[-1]["file_id"])
@@ -2818,8 +2866,8 @@ def main():
         log("⚠️ g_boot_restore:", repr(e))
     threading.Thread(target=gate_reconnect_watcher, daemon=True).start()
     if shop_enabled():
-        threading.Thread(target=gw_poll_loop, daemon=True).start()
-        log("✅ شارژ آنلاین (درگاه) فعاله:", SHOP_HOST)
+        threading.Thread(target=m2_poll_loop, daemon=True).start()
+        log("✅ شارژ فوری (topup/mode2) فعاله:", SHOP_HOST)
     last_id = 0
     while True:
         try:
