@@ -293,7 +293,7 @@ def gate_enabled():
 
 
 def gate_fail_open():
-    return get_setting("gate_fail_open", "0") == "1"
+    return get_setting("gate_fail_open", "1") == "1"
 
 
 MAX_TOPUP = 100_000_000
@@ -1191,8 +1191,13 @@ def gate_pass(chat_id, uid, data, cb_id, username, first_name):
         return True
     if status is None:
         gate_alert_admin()
-        if not is_check and (gate_fail_open() or time.time() - _verified.get(uid, 0) < VERIFIED_GRACE):
-            return True
+        if gate_fail_open() or time.time() - _verified.get(uid, 0) < VERIFIED_GRACE:
+            if not is_check:
+                return True
+            if uid not in _known:
+                ensure_user(uid, username, first_name)
+            show_menu(Ctx(chat_id, uid, None, username, first_name))
+            return False
         if cb_id and not is_check:
             BG.submit(api, "answerCallbackQuery", {"callback_query_id": cb_id}, 5)
         send(chat_id, "⚠️ در حال حاضر امکان بررسی عضویت شما وجود ندارد. لطفاً چند لحظه‌ی دیگر دوباره تلاش کنید.",
