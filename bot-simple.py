@@ -7,8 +7,8 @@
 - دکمه‌های کاربر: تست رایگان | خرید | حساب من | شارژ کیف پول
 - پنل ادمین داخل خود ربات (دکمه‌ی «پنل ادمین» فقط برای ادمین نمایش داده می‌شه، یا دستور /admin)
 - پشتیبانی: کاربر پیام (تیکت) می‌فرسته، ادمین از داخل ربات پاسخ می‌ده یا تیکت رو می‌بنده
-- عضویت اجباری در کانال: قبل از استفاده از ربات، عضویت کاربر با getChatMember چک می‌شه
-  (ربات باید «ادمین» کانال باشه؛ کانال‌ها از «پنل ادمین ← عضویت اجباری» مدیریت می‌شن)
+- عضویت اجباری در کانال: قبل از استفاده از ربات، عضویت کاربر با «اکانت شخصی ادمین» (یوزربات، کتابخانه‌ی spluspy) چک می‌شه
+  (اکانت باید مالک/ادمین کانال باشه؛ لاگین با /gatelogin یا «پنل ادمین ← عضویت اجباری ← اتصال اکانت»)
 
 متغیرهای محیطی لازم:
   BOT_TOKEN            توکن ربات
@@ -19,6 +19,9 @@
 اختیاری:
   CONFIG_API           (پیش‌فرض https://su.randomatic.ir/api/v1/configs)
   CHANNEL_LINK         کانال پیش‌فرض عضویت اجباری (فقط وقتی از پنل هنوز کانالی ثبت نشده)
+  GATE_SYNC_INTERVAL   هر چند ثانیه لیست اعضای کانال تازه بشه (پیش‌فرض 30)
+  GATE_VERIFIED_DAYS   کاربرِ قبلاً‌تاییدشده تا چند روز در زمان قطعی اکانت رد می‌شه (پیش‌فرض 7)
+نیازمندی اضافه: pip install spluspy
 
 نکته: جدول‌ها و کلیدهای settings همون‌هایی هستن که ربات قبلی استفاده می‌کرد
 (users, user_configs, orders, topup_requests, free_trials, settings, wallet_log)،
@@ -32,6 +35,12 @@ import html
 import secrets
 import hashlib
 import threading
+import asyncio
+import builtins
+import getpass
+import glob
+import inspect
+import queue
 from collections import deque, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -1049,14 +1058,769 @@ def adm_tickets(ctx):
 
 
 # ---------------------------------------------------------------------------
-# عضویت اجباری در کانال (Bot API: getChatMember؛ ربات باید ادمین کانال باشد)
+# عضویت اجباری در کانال — با اکانت شخصی ادمین (یوزربات سروش پلاس؛ کتابخانه‌ی spluspy)
 # ---------------------------------------------------------------------------
+# روش کار: ادمین با /gatelogin (یا دکمه‌ی «🔑 اتصال اکانت» در «پنل ادمین ← عضویت اجباری») شماره‌ی اکانتی را
+# می‌فرستد که مالک/ادمین کانال است. کد تأیید هم در همان چت از ادمین گرفته می‌شود و اکانت در پس‌زمینه لاگین
+# می‌ماند. قبل از جواب‌دادن به هر کاربر، عضویتش در کانال(ها) با همین اکانت چک می‌شود (لیست اعضا هر چند ثانیه
+# همگام می‌شود + چک زنده). ربات نیازی ندارد ادمین کانال باشد.
+# دستورهای ادمین: /gatelogin (لاگین)، /gatestatus، /gatedisconnect، /cancel
+# نیازمندی: pip install spluspy
+# نکته: سشن لاگین فقط روی دیسک سرور می‌ماند؛ با ریدیپلوی پاک می‌شود و ربات از ادمین می‌خواهد دوباره لاگین کند.
 MEMBER_TTL = 60                 # عضو تاییدشده تا این مدت دوباره چک نمی‌شه (ثانیه)
-VERIFIED_GRACE = 86400          # اگر چک جواب نداد، کاربری که در این مدت تایید شده بود رد می‌شه
-_member_ok = {}                 # (uid, کانال) -> زمان آخرین تایید
-_verified = {}                  # uid -> زمان آخرین تایید عضویت در همه‌ی کانال‌ها
+GATE_VERIFIED_DAYS = max(1, int(os.getenv("GATE_VERIFIED_DAYS", "7") or 7))   # مهلت کاربرِ قبلاً‌تاییدشده وقتی اکانت قطعه
+GATE_SESSION_NAME = "gate_session"
+GATE_CODE_TIMEOUT = 300         # چند ثانیه منتظر کد/رمز از ادمین بمونه
+GATE_LIVE_TIMEOUT = 6           # حداکثر صبر برای چک زنده‌ی یک کاربر
+GATE_SYNC_INTERVAL = max(5, int(os.getenv("GATE_SYNC_INTERVAL", "30") or 30))  # هر چند ثانیه لیست اعضا تازه بشه
+SLOW_LOG_SECONDS = 2.0
+
+try:
+    import spluspy
+    G_AVAILABLE = True
+except Exception as _gate_imp_err:  # کتابخونه نصب نیست -> گیت خاموش، بقیه‌ی ربات عادی کار می‌کنه
+    spluspy = None
+    G_AVAILABLE = False
+    log("⚠️ کتابخانه‌ی spluspy نصب نیست؛ عضویت اجباری کار نمی‌کند:", _gate_imp_err)
+
+try:
+    from spluspy.tl import functions as tl_functions, types as tl_types
+except Exception:
+    tl_functions, tl_types = None, None
+
+try:
+    from spluspy import events as sp_events
+except Exception:
+    sp_events = None
+
+_G = {"running": False, "starting": False, "waiting": None, "phone": None, "account": None,
+      "client": None, "loop": None, "gen": 0, "notify_to": None,
+      # همه‌چیز بر اساس «لینک کانال» نگه داشته می‌شه
+      "chs": {}, "modes": {}, "refreshed": {}, "members": {}}
+_G_ANSWERS = queue.Queue()
+_G_TSTATE = {}
+_member_ok = {}                 # (uid, لینک کانال) -> زمان آخرین تایید
 _gate_err = {"desc": "", "alert": 0.0}
-_member_err = {}                # کانال -> زمان آخرین چک ناموفق (تا ۶۰ ثانیه دوباره امتحان نمی‌شه)
+
+
+def _gate_opt(env, default="0"):
+    return os.getenv(env, default).strip()
+
+
+def _peruser_unsupported():
+    # سروش پلاس معمولاً چک تکیِ عضو را پشتیبانی نمی‌کند؛ پیش‌فرض: فقط لیست اعضا (GATE_PERUSER=1 برای امتحان چک تکی)
+    return _G.get("peruser_unsupported", _gate_opt("GATE_PERUSER") != "1")
+
+
+def _gm(link):
+    """مجموعه‌ی آیدی اعضای کش‌شده‌ی یک کانال."""
+    return _G["members"].setdefault(link, set())
+
+
+def g_forget_channel(link):
+    """وضعیت درون‌حافظه‌ای یک کانال حذف‌شده را پاک می‌کند."""
+    for k in ("chs", "modes", "refreshed", "members"):
+        _G[k].pop(link, None)
+    for k in [k for k in list(_member_ok) if k[1] == link]:
+        _member_ok.pop(k, None)
+
+
+def g_normalize_phone(s):
+    d = re.sub(r"\D", "", str(s))
+    if d.startswith("00"):
+        d = d[2:]
+    if d.startswith("0"):
+        d = "98" + d[1:]
+    elif len(d) == 10 and d.startswith("9"):
+        d = "98" + d
+    return "+" + d if len(d) >= 10 else None
+
+
+def g_notify_admin(text, kb=None):
+    """به ادمینی که لاگین را شروع کرده (اگر نبود، به همه‌ی ادمین‌ها) پیام می‌دهد."""
+    targets = [_G["notify_to"]] if _G.get("notify_to") else sorted(ADMIN_IDS)
+    for a in targets:
+        send(a, text, kb, parse_mode=None)
+
+
+def delete_message(chat_id, message_id):
+    """حذف پیام (مثلاً پیامی که ادمین توش کد نوشته)؛ اگر سرور پشتیبانی نکرد بی‌صدا رد می‌شود."""
+    try:
+        SESSION.post(BASE_URL + "/deleteMessage", json={"chat_id": chat_id, "message_id": message_id}, timeout=8)
+    except Exception:
+        pass
+
+
+# ---------------- گرفتن کد/رمز لاگین از ادمین ----------------
+def g_ask(kind):
+    while not _G_ANSWERS.empty():
+        _G_ANSWERS.get_nowait()
+    _G["waiting"] = kind
+    if kind == "code":
+        g_notify_admin("📩 کد تأیید به سروش پلاسِ اکانت شما ارسال شد.\n"
+                       "کد را همین‌جا ارسال کنید — ولی با خط‌تیره بین رقم‌ها، مثلاً 1-2-3-4-5\n"
+                       "(اگر کد را سرراست در چت بفرستید ممکن است سروش پلاس باطلش کند)")
+    else:
+        g_notify_admin("🔐 اکانت شما رمز دومرحله‌ای داره. رمز عبور شما را ارسال کنید:")
+    try:
+        ans = _G_ANSWERS.get(timeout=GATE_CODE_TIMEOUT)
+    except queue.Empty:
+        _G["waiting"] = None
+        raise TimeoutError("از ادمین جوابی نیومد")
+    _G["waiting"] = None
+    return re.sub(r"\D", "", ans) if kind == "code" else ans
+
+
+def _g_fake_input(prompt=""):
+    p = str(prompt).lower()
+    if any(k in p for k in ("phone", "mobile", "number", "شماره")):
+        return _G["phone"] or ""
+    if any(k in p for k in ("pass", "2fa", "رمز")):
+        return g_ask("password")
+    return g_ask("code")
+
+
+if G_AVAILABLE:
+    builtins.input = _g_fake_input
+    getpass.getpass = lambda prompt="", stream=None: _g_fake_input(prompt)
+
+
+# ---------------- منطق یوزربات (async) ----------------
+async def g_get_channel(client, link):
+    ch = _G["chs"].get(link)
+    if ch is not None:
+        return ch
+    getter = getattr(client, "get_entity", None) or getattr(client, "get_chat")
+    ch = await getter(parse_channel(link))
+    _G["chs"][link] = ch
+    return ch
+
+
+def _g_part_uid(pt):
+    """آیدی کاربرِ یک participant (فقط خودِ participant؛ نه users جانبی مثل دعوت‌کننده)."""
+    uid_ = getattr(pt, "user_id", None)
+    if uid_ is None:
+        peer = getattr(pt, "peer", None)
+        uid_ = getattr(peer, "user_id", None)
+    return uid_
+
+
+def _g_is_member_participant(part):
+    if tl_types is None:
+        return True
+    return not isinstance(part, (tl_types.ChannelParticipantLeft, tl_types.ChannelParticipantBanned))
+
+
+async def g_raw_all_users(client, ch):
+    """همه‌ی اعضا را با چند فیلتر و صفحه‌بندی از GetParticipantsRequest می‌گیرد (اجتماع نتایج)."""
+    ids = set()
+    if tl_functions is None or tl_types is None:
+        return ids
+    try:
+        inp = await client.get_input_entity(ch)
+    except Exception as e:
+        log("[gate] get_input_entity(channel) error:", repr(e))
+        return ids
+    makers = (("Recent", lambda: tl_types.ChannelParticipantsRecent()),
+              ("Search", lambda: tl_types.ChannelParticipantsSearch(q="")),
+              ("Admins", lambda: tl_types.ChannelParticipantsAdmins()))
+
+    async def _one(name, mk):
+        got = set()
+        offset = 0
+        while offset < 20000:
+            try:
+                res = await client(tl_functions.channels.GetParticipantsRequest(
+                    channel=inp, filter=mk(), offset=offset, limit=200, hash=0))
+            except Exception as e:
+                log(f"[gate] GetParticipants({name}) error:", repr(e))
+                break
+            parts = getattr(res, "participants", None) or []
+            if not parts:
+                break
+            for pt in parts:
+                uid_ = _g_part_uid(pt)
+                if uid_ is not None and _g_is_member_participant(pt):
+                    got.add(uid_)
+            offset += len(parts)
+            if len(parts) < 200:
+                break
+        return got
+
+    for got in await asyncio.gather(*[_one(n, m) for n, m in makers]):
+        ids |= got
+    return ids
+
+
+async def g_deep_search(client, ch, have):
+    """اگر تعداد واقعی اعضای کانال بیشتر از لیست گرفته‌شده بود، با جست‌وجوی حرف‌به‌حرف دنبال بقیه می‌گردد."""
+    extra = set()
+    if _gate_opt("GATE_DEEP_SEARCH") != "1":
+        return extra  # پیش‌فرض خاموش: ده‌ها درخواست پشت‌سرهم ربات را کند می‌کند
+    if tl_functions is None or tl_types is None:
+        return extra
+    now = time.time()
+    if now - _G.get("deep_ts", 0.0) < 600:
+        return extra
+    try:
+        inp = await client.get_input_entity(ch)
+        full = await client(tl_functions.channels.GetFullChannelRequest(inp))
+        total = getattr(getattr(full, "full_chat", None), "participants_count", None)
+    except Exception as e:
+        log("[gate] GetFullChannel error:", repr(e))
+        return extra
+    if not total or total <= have:
+        return extra
+    _G["deep_ts"] = now
+    letters = "abcdefghijklmnopqrstuvwxyz0123456789" + "ابپتثجچحخدذرزسشصضطظعغفقکگلمنوهی"
+    for ch_q in letters:
+        try:
+            res = await client(tl_functions.channels.GetParticipantsRequest(
+                channel=inp, filter=tl_types.ChannelParticipantsSearch(q=ch_q),
+                offset=0, limit=200, hash=0))
+        except Exception as e:
+            log("[gate] deep search error:", repr(e))
+            break
+        for pt in (getattr(res, "participants", None) or []):
+            uid_ = _g_part_uid(pt)
+            if uid_ is not None and _g_is_member_participant(pt):
+                extra.add(uid_)
+    return extra
+
+
+async def g_list_members(client, ch):
+    ids = await g_raw_all_users(client, ch)
+    if not ids:
+        # روش خام جواب نداد؛ متد آماده‌ی کتابخونه رو امتحان کن
+        try:
+            if hasattr(client, "iter_participants"):
+                async for p in client.iter_participants(ch):
+                    ids.add(p.id)
+            elif hasattr(client, "get_participants"):
+                ids = {p.id for p in await client.get_participants(ch)}
+        except Exception as e:
+            log("[gate] list_members error:", repr(e))
+    ids |= await g_deep_search(client, ch, len(ids))
+    return ids
+
+
+async def g_refresh_members(client, link, force=False):
+    now = time.time()
+    if now - _G["refreshed"].get(link, 0.0) < (2 if force else 10):
+        return len(_gm(link))  # همین الان تازه شده؛ دوباره نزن
+    _G["refreshed"][link] = now
+    ch = await g_get_channel(client, link)
+    ids = await g_list_members(client, ch)
+    if ids:
+        _G["members"][link] = set(ids)
+        _G["modes"][link] = "full"
+    else:
+        _G["modes"][link] = "live"
+    return len(ids)
+
+
+async def g_resolve_user(client, uid):
+    for getter in ("get_input_entity", "get_entity"):
+        fn = getattr(client, getter, None)
+        if not fn:
+            continue
+        try:
+            return await fn(uid)
+        except Exception:
+            pass
+    if tl_types is not None and tl_functions is not None:
+        try:
+            iu = tl_types.InputUser(user_id=uid, access_hash=0)
+            res = await client(tl_functions.users.GetUsersRequest([iu]))
+            if res:
+                return await client.get_input_entity(res[0])
+        except Exception:
+            pass
+    return None
+
+
+async def g_resolve_user_fast(client, uid, timeout=3.0):
+    """مثل g_resolve_user ولی با سقف زمان (کاربری که اکانت هیچ‌وقت ندیده نباید جواب ربات را عقب بیندازد)."""
+    try:
+        return await asyncio.wait_for(g_resolve_user(client, uid), timeout)
+    except Exception:
+        return None
+
+
+def _g_unresolved_recent(link, uid, ttl=90.0):
+    return time.time() - _G.setdefault("unresolved", {}).get((link, uid), 0.0) < ttl
+
+
+def _g_mark_unresolved(link, uid):
+    d = _G.setdefault("unresolved", {})
+    if len(d) > 5000:
+        d.clear()
+    d[(link, uid)] = time.time()
+
+
+async def _g_timed(gt, key, coro):
+    _t = time.time()
+    try:
+        return await coro
+    finally:
+        gt[key] = gt.get(key, 0.0) + (time.time() - _t)
+
+
+async def g_check_one(client, ch, link, uid, force=False):
+    """True/False. (زمان هر مرحله‌ی چک عضویت لاگ می‌شود تا کندی‌ها قابل ردیابی باشن.)"""
+    gt = {}
+    _t0 = time.time()
+    res = None
+    try:
+        res = await _g_check_one_impl(client, ch, link, uid, force, gt)
+        return res
+    finally:
+        _tot = time.time() - _t0
+        if _tot > SLOW_LOG_SECONDS:
+            parts = " ".join(f"{k}={v:.1f}s" for k, v in gt.items())
+            log(f"[gate-slow] uid={uid} force={int(bool(force))} result={res} total={_tot:.1f}s {parts}".rstrip())
+
+
+async def _g_check_one_impl(client, ch, link, uid, force, gt):
+    if force:
+        # چک اجباری (دکمه‌ی «عضو شدم»): اول لیست رو تازه کن تا لفت‌دادن‌ها دیده بشن
+        try:
+            await _g_timed(gt, "refresh", g_refresh_members(client, link, force=True))
+        except Exception as e:
+            log("[gate] forced refresh failed:", repr(e))
+    if uid in _gm(link):
+        return True
+    if not force:
+        try:
+            await _g_timed(gt, "refresh", g_refresh_members(client, link, force=False))
+        except Exception as e:
+            log("[gate] refresh before check failed:", repr(e))
+        if uid in _gm(link):
+            return True
+    if _peruser_unsupported():
+        return False  # چک تکی پشتیبانی نمی‌شه و لیست تازه‌ست؛ الکی منتظر نمون
+    if not force and _g_unresolved_recent(link, uid):
+        return False
+    user = await _g_timed(gt, "resolve", g_resolve_user_fast(client, uid))
+    if user is None:
+        if not force:
+            _g_mark_unresolved(link, uid)
+            return False
+        await _g_timed(gt, "refresh", g_refresh_members(client, link, force=True))
+        if uid in _gm(link):
+            return True
+        user = await _g_timed(gt, "resolve", g_resolve_user_fast(client, uid))
+        if user is None:
+            _g_mark_unresolved(link, uid)
+            return False
+
+    if tl_functions is not None:
+        try:
+            res = await _g_timed(gt, "participant", client(tl_functions.channels.GetParticipantRequest(ch, user)))
+            return _g_is_member_participant(res.participant)
+        except Exception as e:
+            if "NotParticipant" in type(e).__name__:
+                return False
+            if "NOT_SUPPORTED" in repr(e):
+                _G["peruser_unsupported"] = True  # سروش پلاس چک تکی رو پشتیبانی نمی‌کنه
+            log("[gate] GetParticipant error:", repr(e))
+
+    if hasattr(client, "get_chat_member"):
+        try:
+            m = await client.get_chat_member(ch, user)
+            status = str(getattr(m, "status", "")).lower()
+            if status:
+                return not any(s in status for s in ("left", "banned", "kicked"))
+        except Exception as e:
+            log("[gate] get_chat_member error:", repr(e))
+
+    if hasattr(client, "get_permissions"):
+        try:
+            if (await client.get_permissions(ch, user)) is not None:
+                return True
+        except Exception as e:
+            if "NotParticipant" in type(e).__name__:
+                return False
+            log("[gate] get_permissions error:", repr(e))
+
+    return uid in _gm(link)
+
+
+async def g_check_live(client, uid, link, force=False):
+    ch = await g_get_channel(client, link)
+    return await g_check_one(client, ch, link, uid, force=force)
+
+
+async def g_validate_channel(client, link):
+    """کانال را با اکانت یوزربات باز می‌کند و لیست اعضاش را می‌گیرد → (عنوان, تعداد اعضا).
+    اگر لیست اعضا برنگرده (یعنی اکانت ادمین کانال نیست) خطا می‌ده؛ چون با چنین کانالی همه‌ی کاربرها گیر می‌کردند."""
+    _G["chs"].pop(link, None)
+    ch = await g_get_channel(client, link)
+    ids = await g_list_members(client, ch)
+    if not ids:
+        _G["chs"].pop(link, None)
+        raise RuntimeError("لیست اعضای کانال خالی برگشت؛ اکانت باید مالک/ادمین کانال باشد")
+    _G["members"][link] = set(ids)
+    _G["modes"][link] = "full"
+    _G["refreshed"][link] = time.time()
+    title = getattr(ch, "title", None) or getattr(ch, "username", None) or link
+    return str(title), len(ids)
+
+
+def _g_event_links(event):
+    """لینک کانال(های) مربوط به یک رویداد عضویت؛ اگر تشخیص داده نشود None."""
+    try:
+        cid = getattr(event, "chat_id", None)
+        if cid is None:
+            return None
+        cid_s = str(abs(int(cid)))
+        hits = []
+        for lk, ch in list(_G["chs"].items()):
+            chid = getattr(ch, "id", None)
+            if chid is None:
+                continue
+            chid_s = str(abs(int(chid)))
+            if cid_s == chid_s or cid_s.endswith(chid_s):
+                hits.append(lk)
+        return hits or None
+    except Exception:
+        return None
+
+
+def g_register_join_handler(client):
+    if sp_events is None or not hasattr(client, "add_event_handler"):
+        log("[gate] events پشتیبانی نمی‌شه؛ فقط چک زنده فعاله")
+        return
+    try:
+        async def _on_action(event, *_extra):
+            try:
+                uids = list(getattr(event, "user_ids", None) or [])
+                single = getattr(event, "user_id", None)
+                if single is not None:
+                    uids.append(single)
+                if not uids:
+                    return
+                links = _g_event_links(event)
+                if getattr(event, "user_left", False) or getattr(event, "user_kicked", False):
+                    for lk in (links if links is not None else list(_G["members"].keys())):
+                        for x in uids:
+                            _gm(lk).discard(x)
+                elif links:
+                    for lk in links:
+                        for x in uids:
+                            _gm(lk).add(x)
+            except Exception as e:
+                log("[gate] event handler error:", repr(e))
+
+        client.add_event_handler(_on_action, sp_events.ChatAction())
+    except Exception as e:
+        log("[gate] register handler error:", repr(e))
+
+
+async def g_sync_loop(client, gen):
+    notified = {}
+    while _G["gen"] == gen:
+        for link in gate_channels():
+            if _G["gen"] != gen:
+                return
+            try:
+                n = await g_refresh_members(client, link, force=True)
+                mode = _G["modes"].get(link)
+                key = (link, mode)
+                if notified.get(link) != key:
+                    notified[link] = key
+                    if mode == "full":
+                        g_notify_admin(f"✅ کانال {link} همگام شد ({n} عضو). عضویت‌ها از اکنون چک می‌شوند.")
+                    else:
+                        g_notify_admin(f"✅ به کانال {link} وصل شدم. لیست کامل اعضا برنگشت، پس عضویت هر کاربر "
+                                       "موقع درخواست زنده چک می‌شود.")
+            except Exception as e:
+                log("[gate] sync error:", link, repr(e))
+                if "flood" in repr(e).lower() or "too_many" in repr(e).lower() or "429" in repr(e):
+                    _G["flood"] = True
+                _G["chs"].pop(link, None)
+                if notified.get(link) != ("err", link):
+                    notified[link] = ("err", link)
+                    g_notify_admin(f"⚠️ نتوانستم به کانال {link} وصل بشم. مطمئن شو لینک درسته و اکانت "
+                                   f"({_G['account'] or '؟'}) مالک/ادمین کانال هست.\nخطا: {e!r}")
+        wait = GATE_SYNC_INTERVAL
+        if _G.pop("flood", False):
+            wait = max(wait, 60)  # محدودیت سرعت سروش پلاس؛ یه مدت آروم‌تر
+        for _ in range(int(wait)):
+            if _G["gen"] != gen:
+                return
+            await asyncio.sleep(1)
+
+
+async def g_userbot_main(phone, gen):
+    _G["loop"] = asyncio.get_running_loop()
+
+    client = spluspy.Client(GATE_SESSION_NAME)
+    kwargs = {"phone": phone}
+    try:
+        if "code_callback" in inspect.signature(client.start).parameters:
+            kwargs["code_callback"] = lambda: g_ask("code")
+    except (TypeError, ValueError):
+        pass
+
+    res = client.start(**kwargs)
+    if inspect.isawaitable(res):
+        await res
+
+    set_setting("gate_phone", phone)
+
+    try:
+        me = client.get_me()
+        if inspect.isawaitable(me):
+            me = await me
+        uname = getattr(me, "username", None)
+        _G["account"] = ("@" + uname) if uname else str(getattr(me, "id", ""))
+    except Exception as e:
+        log("[gate] get_me error:", repr(e))
+
+    if _G["gen"] != gen:
+        return
+    g_register_join_handler(client)
+    _G["running"], _G["starting"], _G["client"] = True, False, client
+    g_notify_admin("✅ لاگین انجام شد. در حال همگام‌سازی کانال‌ها ...")
+
+    await g_sync_loop(client, gen)
+
+
+def g_userbot_thread(phone, gen):
+    try:
+        asyncio.run(g_userbot_main(phone, gen))
+    except Exception as e:
+        log("[gate] userbot error:", repr(e))
+        if _G["gen"] == gen:
+            _G["running"], _G["starting"], _G["waiting"] = False, False, None
+            g_notify_admin(f"❌ خطا در اتصال اکانت:\n{e!r}\n\nدوباره /gatelogin بزنید.")
+
+
+def g_start_userbot(phone):
+    _G["gen"] += 1
+    gen = _G["gen"]
+    _G.update({"phone": phone, "starting": True, "running": False, "client": None, "chs": {}})
+    threading.Thread(target=g_userbot_thread, args=(phone, gen), daemon=True).start()
+
+
+def _g_session_files():
+    return [f for f in glob.glob(GATE_SESSION_NAME + "*")
+            if not f.endswith(("-journal", "-wal", "-shm")) and os.path.isfile(f)]
+
+
+def g_boot_restore():
+    """موقع بالا آمدن ربات: اگر سشن روی دیسک هست وصل می‌شود، وگرنه (مثلاً بعد از ریدیپلوی) از ادمین لاگین می‌خواهد."""
+    if not G_AVAILABLE or not gate_enabled() or not gate_channels():
+        return
+    phone = get_setting("gate_phone", "")
+    if phone and _g_session_files():
+        g_start_userbot(phone)
+        return
+    try:
+        g_notify_admin("🔐 اکانت عضویت اجباری وصل نیست (احتمالاً ربات ریدیپلوی شده).\n"
+                       "برای وصل‌شدن دوباره، /gatelogin بزنید و شماره/کد را ارسال کنید.")
+    except Exception as e:
+        log("[gate] پیام درخواست لاگین به ادمین نرفت:", repr(e))
+
+
+async def _g_safe_disconnect(client):
+    res = client.disconnect()
+    if inspect.isawaitable(res):
+        await res
+
+
+def g_disconnect():
+    _G["gen"] += 1  # حلقه‌ی همگام‌سازی قبلی خودش تموم می‌شه
+    client, loop = _G["client"], _G["loop"]
+    if client is not None and loop is not None:
+        try:
+            asyncio.run_coroutine_threadsafe(_g_safe_disconnect(client), loop).result(timeout=10)
+        except Exception:
+            pass
+    try:
+        set_setting("gate_phone", "")
+    except Exception:
+        pass
+    for f in glob.glob(GATE_SESSION_NAME + "*"):
+        try:
+            os.remove(f)
+        except Exception:
+            pass
+    _G.update({"running": False, "starting": False, "waiting": None, "phone": None, "account": None,
+               "client": None, "loop": None, "chs": {}, "modes": {}, "refreshed": {}, "members": {}})
+    _member_ok.clear()
+
+
+def gate_reconnect_watcher():
+    """اگر اکانت قطع شد (و سشنش روی دیسک هست و ادمین دستی قطعش نکرده)، خودکار با backoff دوباره وصلش می‌کند."""
+    time.sleep(60)
+    fails = 0
+    while True:
+        try:
+            if G_AVAILABLE and gate_enabled() and not (_G["running"] or _G["starting"] or _G["waiting"]):
+                phone = get_setting("gate_phone", "")
+                if phone and _g_session_files():
+                    log("[gate] اکانت قطع بود؛ تلاش برای وصل شدن دوباره ...")
+                    g_start_userbot(phone)
+                    fails += 1
+                else:
+                    fails = 0
+            else:
+                fails = 0
+        except Exception as e:
+            log("[gate] reconnect watcher error:", repr(e))
+        time.sleep(min(60 * (2 ** min(fails, 5)), 1800))
+
+
+# ---------------- کاربرهایی که قبلاً عضویتشون تأیید شده (برای وقتی اکانت موقتاً قطعه) ----------------
+_verified_mem = {}              # uid -> زمان آخرین تایید
+_VERIFIED_WRITE_EVERY = 3600
+_verified_table_ready = False
+
+
+@retry
+def _verified_write(uid):
+    global _verified_table_ready
+    if not _verified_table_ready:
+        q("CREATE TABLE IF NOT EXISTS gate_verified (user_id INTEGER PRIMARY KEY, verified_at REAL)", write=True)
+        _verified_table_ready = True
+    q("INSERT INTO gate_verified (user_id, verified_at) VALUES (?, ?) "
+      "ON CONFLICT(user_id) DO UPDATE SET verified_at=excluded.verified_at", (uid, time.time()), write=True)
+
+
+def gate_mark_verified(uid):
+    now = time.time()
+    if now - _verified_mem.get(uid, 0) < _VERIFIED_WRITE_EVERY:
+        return
+    if len(_verified_mem) > 100000:
+        _verified_mem.clear()
+    _verified_mem[uid] = now
+    BG.submit(_verified_write, uid)
+
+
+def gate_recently_verified(uid):
+    """True اگر این کاربر در GATE_VERIFIED_DAYS روز اخیر عضو بودنش تأیید شده."""
+    limit = GATE_VERIFIED_DAYS * 86400
+    if time.time() - _verified_mem.get(uid, 0) < limit and uid in _verified_mem:
+        return True
+    try:
+        q("CREATE TABLE IF NOT EXISTS gate_verified (user_id INTEGER PRIMARY KEY, verified_at REAL)", write=True)
+        row = q("SELECT verified_at FROM gate_verified WHERE user_id=?", (uid,), fetch="one")
+    except Exception as e:
+        log("⚠️ خواندن gate_verified ناموفق:", e)
+        return False
+    ts = float(row[0]) if row and row[0] else 0.0
+    if ts and time.time() - ts < limit:
+        _verified_mem[uid] = ts
+        return True
+    return False
+
+
+# ---------------- لاگین / مدیریت اکانت از چت ادمین ----------------
+G_CONTACT_KB = {"keyboard": [[{"text": "📱 ارسال شماره من", "request_contact": True}]],
+                "resize_keyboard": True, "one_time_keyboard": True}
+G_REMOVE_KB = {"remove_keyboard": True}
+
+
+def g_begin_login(chat_id):
+    """شروع لاگین: از ادمین شماره می‌خواهد."""
+    if not G_AVAILABLE:
+        send(chat_id, "⚠️ عضویت اجباری کار نمی‌کند چون کتابخانه‌ی spluspy روی سرور نصب نیست.\n"
+                      "spluspy را به requirements اضافه کنید و دوباره دیپلوی کنید.", parse_mode=None)
+        return
+    if _G["running"] or _G["starting"] or _G["waiting"]:
+        send(chat_id, "ℹ️ اکانت همین الان وصل است/در حال وصل‌شدن است. برای لاگین دوباره، اول /gatedisconnect بزنید.",
+             parse_mode=None)
+        return
+    _G["notify_to"] = chat_id
+    _G_TSTATE["phone"] = chat_id
+    send(chat_id, "📱 شماره‌ی اکانتی را ارسال کنید که مالک/ادمین کانال است (با دکمه‌ی زیر یا دستی تایپ کنید).\n"
+                  "برای انصراف /cancel بزنید.", G_CONTACT_KB, parse_mode=None)
+
+
+def g_status_text():
+    st = "🟢 وصل" if _G["running"] else ("🟡 در حال وصل‌شدن" if _G["starting"] else "🔴 وصل نیست (/gatelogin)")
+    lines = []
+    for lk in gate_channels():
+        md = {"full": "لیست کامل", "live": "چک زنده"}.get(_G["modes"].get(lk), "—")
+        lines.append(f"• {lk} — {md} — {len(_gm(lk))} عضو")
+    return f"وضعیت اکانت: {st}\nاکانت: {_G['account'] or '—'}\nکانال‌ها:\n" + ("\n".join(lines) or "—")
+
+
+def admin_gate_handler(msg, chat_id, uid, text):
+    """پیام‌های ادمین مربوط به لاگین/مدیریت اکانت را مدیریت می‌کند. True یعنی مصرف شد."""
+    if not is_admin(uid):
+        return False
+    cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
+
+    # جواب کد تأیید / رمز دومرحله‌ی (پیام بعد از دریافت پاک می‌شود)
+    if _G["waiting"] and text and not cmd:
+        _G_ANSWERS.put(text)
+        if msg.get("message_id") is not None:
+            delete_message(chat_id, msg["message_id"])
+        return True
+
+    if cmd == "/gatestatus":
+        send(chat_id, g_status_text(), parse_mode=None)
+        return True
+
+    if cmd == "/gatedisconnect":
+        g_disconnect()
+        send(chat_id, "🗑 اکانت قطع شد و سشن پاک شد. برای وصل‌شدن دوباره /gatelogin بزنید.", parse_mode=None)
+        return True
+
+    if cmd == "/gatelogin":
+        g_begin_login(chat_id)
+        return True
+
+    if _G_TSTATE.get("phone") == chat_id:
+        if cmd == "/cancel":
+            _G_TSTATE.pop("phone", None)
+            send(chat_id, "باشه، لغو شد.", G_REMOVE_KB, parse_mode=None)
+            return True
+        contact = msg.get("contact")
+        if contact or (text and not cmd):
+            phone = g_normalize_phone((contact or {}).get("phone_number") or text)
+            if not phone:
+                send(chat_id, "این را نتوانستم به‌عنوان شماره بخوانم. دوباره ارسال کنید.", G_CONTACT_KB, parse_mode=None)
+                return True
+            _G_TSTATE.pop("phone", None)
+            send(chat_id, f"📲 در حال ورود با شماره {phone} ...", G_REMOVE_KB, parse_mode=None)
+            g_start_userbot(phone)
+            return True
+    return False
+
+
+# ---------------- چک عضویت (برای بقیه‌ی کد ربات) ----------------
+def check_member(uid, link, fresh=False):
+    """True (عضوه) / False (عضو نیست) / None (اکانت وصل نیست یا چک جواب نداد) برای یک کانال مشخص."""
+    client, loop = _G["client"], _G["loop"]
+    if not _G["running"] or client is None or loop is None:
+        _gate_err["desc"] = "اکانت یوزربات وصل نیست"
+        return None
+    now = time.time()
+    ck = (uid, link)
+    if not fresh:
+        if uid in _gm(link):
+            return True
+        if now - _member_ok.get(ck, 0) < MEMBER_TTL:
+            return True
+        if _G["modes"].get(link) == "full" and now - _G["refreshed"].get(link, 0.0) < 30 and _peruser_unsupported():
+            return False  # لیست همین چند ثانیه پیش تازه شده؛ نیازی به رفت‌وبرگشت به لوپ یوزربات نیست
+    try:
+        fut = asyncio.run_coroutine_threadsafe(g_check_live(client, uid, link, force=fresh), loop)
+        member = bool(fut.result(timeout=GATE_LIVE_TIMEOUT))
+    except Exception as e:
+        log("⚠️ خطا در چک عضویت:", repr(e))
+        _gate_err["desc"] = repr(e)[:200]
+        return None
+    if member:
+        _member_ok[ck] = now
+    else:
+        _member_ok.pop(ck, None)
+        _gm(link).discard(uid)
+    return member
 
 
 def parse_channel(raw):
@@ -1109,34 +1873,6 @@ def set_gate_channels(links):
     set_setting("gate_channels", json.dumps(list(links), ensure_ascii=False))
 
 
-def check_member(uid, link, fresh=False):
-    """True (عضو) / False (عضو نیست) / None (چک جواب نداد؛ مثلاً ربات ادمین کانال نیست)."""
-    name = parse_channel(link)
-    if name is None:
-        return None
-    ck = (uid, str(name).lower())
-    if not fresh and time.time() - _member_ok.get(ck, 0) < MEMBER_TTL:
-        return True
-    if not fresh and time.time() - _member_err.get(ck[1], 0) < MEMBER_TTL:
-        return None
-    chat = name if isinstance(name, int) else "@" + name
-    j = api("getChatMember", {"chat_id": chat, "user_id": uid}, timeout=8)
-    if not j.get("ok"):
-        _gate_err["desc"] = str(j.get("description") or "")[:200]
-        _member_err[ck[1]] = time.time()
-        return None
-    res = j.get("result") or {}
-    status = str(res.get("status", "")).lower()
-    if status in ("member", "administrator", "creator", "owner") or (
-            status == "restricted" and res.get("is_member") is not False):
-        _member_ok[ck] = time.time()
-        return True
-    if status in ("left", "kicked", "banned", "restricted"):
-        _member_ok.pop(ck, None)
-        return False
-    return None
-
-
 def channels_status(uid, fresh=False):
     """(وضعیت, کانال‌های ناقص): True = عضو همه، False = حداقل در یکی عضو نیست، None = چک جواب نداد."""
     links = gate_channels()
@@ -1172,10 +1908,11 @@ def gate_alert_admin():
         return
     _gate_err["alert"] = time.time()
     for a in ADMIN_IDS:
-        send(a, "⚠️ بررسی عضویت اجباری پاسخ نمی‌دهد. لطفاً بررسی کنید که ربات در کانال «ادمین» باشد.\n"
+        send(a, "⚠️ بررسی عضویت اجباری پاسخ نمی‌دهد (اکانت یوزربات وصل نیست یا خطا دارد).\n"
                 + (f"خطا: {_gate_err['desc']}\n" if _gate_err["desc"] else "")
                 + ("کاربران فعلاً بدون بررسی عبور داده می‌شوند." if gate_fail_open()
-                   else "کاربران جدید تا رفع مشکل نمی‌توانند از ربات استفاده کنند."),
+                   else "کاربران تاییدشده‌ی قبلی رد می‌شوند ولی کاربر جدید تا وصل شدن اکانت نمی‌تواند از ربات استفاده کند.")
+                + "\nوضعیت: /gatestatus — لاگین دوباره: /gatelogin",
              parse_mode=None)
 
 
@@ -1191,7 +1928,7 @@ def gate_pass(chat_id, uid, data, cb_id, username, first_name):
         time.sleep(2)                       # عضو تازه ممکنه چند ثانیه طول بکشه تا ثبت بشه
         status, missing = channels_status(uid, fresh=True)
     if status is True:
-        _verified[uid] = time.time()
+        gate_mark_verified(uid)
         if is_check:
             if uid not in _known:
                 ensure_user(uid, username, first_name)
@@ -1201,7 +1938,7 @@ def gate_pass(chat_id, uid, data, cb_id, username, first_name):
         return True
     if status is None:
         gate_alert_admin()
-        if gate_fail_open() or time.time() - _verified.get(uid, 0) < VERIFIED_GRACE:
+        if gate_fail_open() or gate_recently_verified(uid):
             if not is_check:
                 return True
             if uid not in _known:
@@ -1235,6 +1972,8 @@ def adm_gate(ctx, note=None):
     lines = [f"📢 <b>عضویت اجباری در کانال</b>\n",
              f"وضعیت: {'✅ روشن' if on else '⛔️ خاموش'}",
              f"در صورت پاسخ‌ندادن بررسی: {'عبور کاربران' if gate_fail_open() else 'مسدود ماندن کاربران جدید'}",
+             "اکانت یوزربات: " + ("🟢 وصل" + (f" ({html.escape(str(_G['account']))})" if _G["account"] else "") if _G["running"]
+                                  else ("🟡 در حال وصل‌شدن" if _G["starting"] else "🔴 وصل نیست")),
              "\n<b>کانال‌ها:</b>" if links else "\nهیچ کانالی ثبت نشده؛ عضویت اجباری اعمال نمی‌شود."]
     rows = []
     for lk in links:
@@ -1245,6 +1984,7 @@ def adm_gate(ctx, note=None):
         lines.append("\n" + note)
     rows = [[btn("⛔️ خاموش کردن" if on else "✅ روشن کردن", "ag_tg")],
             [btn("♻️ در خطا: مسدود" if gate_fail_open() else "♻️ در خطا: عبور", "ag_fo")],
+            [btn("🔌 قطع اکانت", "ag_disc") if (_G["running"] or _G["starting"]) else btn("🔑 اتصال اکانت", "ag_login")],
             [btn("➕ افزودن کانال", "ag_add")]] + rows + [[btn("⬅️ بازگشت", "adm")]]
     ctx.show("\n".join(lines), ikb(rows))
 
@@ -1252,7 +1992,7 @@ def adm_gate(ctx, note=None):
 def adm_gate_add_ask(ctx):
     steps[ctx.chat_id] = {"step": "adm_gate_add", "ts": time.time()}
     ctx.show("➕ <b>افزودن کانال</b>\n\nلینک یا یوزرنیم کانال را بفرستید (مثلاً <code>https://splus.ir/mychannel</code> یا "
-             "<code>@mychannel</code>).\n\n⚠️ ربات باید در کانال «ادمین» باشد. لینک دعوت خصوصی پشتیبانی نمی‌شود.",
+             "<code>@mychannel</code>).\n\n⚠️ اکانت یوزربات باید مالک/ادمین کانال باشد. لینک دعوت خصوصی پشتیبانی نمی‌شود.",
              ikb([[btn("❌ انصراف", "adm_gate")]]))
 
 
@@ -1264,15 +2004,24 @@ def adm_gate_add_submit(ctx, text):
     link, name = norm
     if any(_ch_hash(x) == _ch_hash(link) or str(parse_channel(x)).lower() == name.lower() for x in gate_channels()):
         return adm_gate(ctx, "ℹ️ این کانال از قبل در لیست هست.")
-    # اعتبارسنجی: اگر ربات نتونه عضویت رو بررسی کنه، افزودنش همه‌ی کاربرها رو قفل می‌کرد
-    if check_member(ctx.uid, link, fresh=True) is None:
-        ctx.send("⚠️ ربات نتوانست عضویت را در این کانال بررسی کند؛ کانال اضافه نشد.\n"
-                 "مطمئن شوید ربات در کانال «ادمین» است و لینک درست است.\n"
-                 + (f"خطا: {_gate_err['desc']}" if _gate_err["desc"] else ""),
+    # اعتبارسنجی: اگر اکانت نتونه لیست اعضا رو بگیره، افزودنش همه‌ی کاربرها رو قفل می‌کرد
+    client, loop = _G["client"], _G["loop"]
+    if not (_G["running"] and client is not None and loop is not None):
+        ctx.send("⚠️ اکانت یوزربات وصل نیست؛ اول با «🔑 اتصال اکانت» (یا /gatelogin) لاگین کنید.",
+                 ikb([[btn("❌ انصراف", "adm_gate")]]))
+        return
+    ctx.send("⏳ در حال بررسی کانال ...")
+    try:
+        title, count = asyncio.run_coroutine_threadsafe(g_validate_channel(client, link), loop).result(timeout=40)
+    except Exception as e:
+        log("[gate] validate channel error:", link, repr(e))
+        ctx.send("❌ نتوانستم کانال را اضافه کنم. مطمئن شوید لینک درست است و اکانت "
+                 f"({html.escape(str(_G['account'] or '؟'))}) مالک/ادمین کانال است.\n"
+                 f"خطا: {html.escape(str(e) or repr(e))}",
                  ikb([[btn("❌ انصراف", "adm_gate")]]))
         return
     set_gate_channels(gate_channels() + [link])
-    adm_gate(ctx, f"✅ کانال @{name} اضافه شد. از این پس کاربران باید در آن عضو باشند.")
+    adm_gate(ctx, f"✅ کانال «{html.escape(title)}» اضافه شد ({count} عضو). از این پس کاربران باید در آن عضو باشند.")
 
 
 def adm_gate_delete(ctx, h):
@@ -1281,7 +2030,7 @@ def adm_gate_delete(ctx, h):
     if not target:
         return adm_gate(ctx, "⚠️ این کانال دیگر در لیست نیست.")
     set_gate_channels([lk for lk in links if lk != target])
-    _member_ok.clear()
+    g_forget_channel(target)
     adm_gate(ctx, f"🗑 کانال {html.escape(str(target))} حذف شد.")
 
 
@@ -1583,6 +2332,11 @@ def handle_callback(cb):
         if data == "ag_fo":
             set_setting("gate_fail_open", "0" if gate_fail_open() else "1")
             return adm_gate(ctx)
+        if data == "ag_login":
+            return g_begin_login(ctx.chat_id)
+        if data == "ag_disc":
+            g_disconnect()
+            return adm_gate(ctx, "🗑 اکانت قطع شد و سشن پاک شد.")
         if data == "ag_add":
             return adm_gate_add_ask(ctx)
         if data.startswith("ag_del:"):
@@ -1674,6 +2428,8 @@ def handle_message(msg):
     text = (msg.get("text") or "").strip()
     photos = msg.get("photo")
 
+    if is_admin(uid) and admin_gate_handler(msg, chat_id, uid, text):   # لاگین/مدیریت اکانت عضویت اجباری
+        return
     if uid not in _known:
         ensure_user(uid, ctx.username, ctx.first_name)
     elif text.startswith("/start"):
@@ -1776,6 +2532,11 @@ def get_updates(offset):
 def main():
     init_db()
     log("✅ ربات روشن شد. ادمین‌ها:", sorted(ADMIN_IDS))
+    try:
+        g_boot_restore()
+    except Exception as e:
+        log("⚠️ g_boot_restore:", repr(e))
+    threading.Thread(target=gate_reconnect_watcher, daemon=True).start()
     last_id = 0
     while True:
         try:
