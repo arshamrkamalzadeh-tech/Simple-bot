@@ -25,6 +25,7 @@
   SHOP_USERNAME + SHOP_PASSWORD   حساب مشتری ربات توی فروشگاه (پیشنهادی؛ توکن خودکار تمدید می‌شه)
   SHOP_TOKEN                      یا به‌جاش توکن آماده (۳۰ روزه، دستی باید عوض بشه)
   SHOP_HOST                       (پیش‌فرض skytunnel.covsl.shop)
+  SHOP_PROXY                      (اختیاری) پروکسی برای اتصال به فروشگاه اگه سرور ربات مستقیم بهش وصل نمی‌شه
   SHOP_POLL_INTERVAL              هر چند ثانیه وضعیت پرداخت‌ها چک بشه (پیش‌فرض 20)
 نیازمندی اضافه: pip install spluspy
 
@@ -66,6 +67,7 @@ SHOP_HOST = os.getenv("SHOP_HOST", "skytunnel.covsl.shop").strip()
 SHOP_TOKEN = os.getenv("SHOP_TOKEN", "").strip()
 SHOP_USERNAME = os.getenv("SHOP_USERNAME", "").strip()
 SHOP_PASSWORD = os.getenv("SHOP_PASSWORD", "").strip()
+SHOP_PROXY = os.getenv("SHOP_PROXY", "").strip()   # اختیاری، مثلاً http://user:pass@host:port یا socks5h://host:port
 SHOP_POLL_INTERVAL = max(5, int(os.getenv("SHOP_POLL_INTERVAL", "20") or 20))
 
 _missing = [n for n, v in (("BOT_TOKEN", TOKEN), ("CONFIG_KEY", CONFIG_KEY),
@@ -75,7 +77,7 @@ if _missing:
     raise SystemExit("این متغیرهای محیطی تنظیم نشدن: " + ", ".join(_missing))
 
 BASE_URL = "https://api.splus.ir/bot" + TOKEN
-_SECRETS = [TOKEN, CONFIG_KEY, TURSO_AUTH_TOKEN, SHOP_TOKEN, SHOP_PASSWORD]
+_SECRETS = [TOKEN, CONFIG_KEY, TURSO_AUTH_TOKEN, SHOP_TOKEN, SHOP_PASSWORD, SHOP_PROXY]
 
 
 def log(*args):
@@ -92,6 +94,9 @@ def is_admin(uid):
 
 
 SESSION = requests.Session()
+SHOP_SESSION = requests.Session()               # فقط برای فروشگاه (اگه SHOP_PROXY ست باشه از پروکسی رد می‌شه)
+if SHOP_PROXY:
+    SHOP_SESSION.proxies = {"http": SHOP_PROXY, "https": SHOP_PROXY}
 SESSION.mount("https://", requests.adapters.HTTPAdapter(pool_connections=20, pool_maxsize=20))
 BG = ThreadPoolExecutor(max_workers=4)          # کارهای پس‌زمینه (پاسخ callback، یادداشت کانفیگ، پیام همگانی)
 WORKERS = ThreadPoolExecutor(max_workers=16)    # پردازش آپدیت‌ها
@@ -906,9 +911,9 @@ def shop_login():
         return False
     t0 = time.time()
     try:
-        r = SESSION.post(f"https://{SHOP_HOST}/api/shopweb/login",
+        r = SHOP_SESSION.post(f"https://{SHOP_HOST}/api/shopweb/login",
                          headers={"X-Storefront-Host": SHOP_HOST},
-                         json={"username": SHOP_USERNAME, "password": SHOP_PASSWORD}, timeout=(10, 40))
+                         json={"username": SHOP_USERNAME, "password": SHOP_PASSWORD}, timeout=(30, 60))
         j = r.json()
     except Exception as e:
         log(f"⚠️ shop login ({time.time() - t0:.1f}s):", type(e).__name__)
@@ -923,7 +928,7 @@ def shop_login():
     return True
 
 
-def shop_call(method, path, body=None, timeout=(10, 45)):
+def shop_call(method, path, body=None, timeout=(30, 60)):
     """درخواست به Shop API. خروجی: (status_code, dict). خطای شبکه → (0, {'error':..., 'message':...})."""
     if not SHOP_TOKEN and not shop_login():
         return 0, {"error": "no_token", "message": "توکن فروشگاه تنظیم نشده یا لاگین ناموفق بود"}
@@ -933,7 +938,7 @@ def shop_call(method, path, body=None, timeout=(10, 45)):
                    "Authorization": "Bearer " + SHOP_TOKEN}
         t0 = time.time()
         try:
-            r = SESSION.request(method, url, headers=headers, json=body, timeout=timeout)
+            r = SHOP_SESSION.request(method, url, headers=headers, json=body, timeout=timeout)
         except Exception as e:
             log(f"⚠️ shop {method} {path} ({time.time() - t0:.1f}s):", type(e).__name__)
             return 0, {"error": type(e).__name__, "message": str(e)[:200]}
@@ -978,7 +983,7 @@ def check_topup2(req_id):
     if not row or row[2] != "wait2" or not row[3]:
         return "closed"
     uid, amount, sid, created = int(row[0]), int(row[1]), str(row[3]), row[4]
-    code, j = shop_call("GET", f"/topup/{sid}", timeout=(8, 25))
+    code, j = shop_call("GET", f"/topup/{sid}", timeout=(20, 40))
     st = _status_of(j) if code == 200 else ""
     if code == 404 or (code != 200 and _age_hours(created) > 24):
         st = "expired"
@@ -1113,7 +1118,7 @@ def topup2_cancel(ctx, rid):
     if check_topup2(rid) != "wait":          # شاید همین الان پرداخت شده؛ اول وضعیت واقعی رو اعمال می‌کنیم
         return
     sid = q("SELECT shop_id FROM topup_requests WHERE id=?", (rid,), fetch="one")
-    code, j = shop_call("POST", "/topup/cancel", {"topupId": str(sid[0])}, timeout=(8, 25))
+    code, j = shop_call("POST", "/topup/cancel", {"topupId": str(sid[0])}, timeout=(20, 40))
     if code != 200:
         log("⚠️ لغو در فروشگاه ناموفق:", code, json.dumps(j, ensure_ascii=False)[:300])
         return ctx.send("⚠️ لغو انجام نشد. اگه پرداخت نکردید، درخواست خودش منقضی می‌شه.",
@@ -1127,11 +1132,11 @@ def admin_shoptest(ctx):
     if not shop_enabled():
         return ctx.send("⚠️ SHOP_TOKEN یا SHOP_USERNAME/SHOP_PASSWORD تنظیم نشده.")
     t0 = time.time()
-    c1, j1 = shop_call("GET", "/storefront", timeout=(10, 30))
+    c1, j1 = shop_call("GET", "/storefront", timeout=(30, 40))
     t1 = time.time() - t0
     m2 = ((j1.get("payments") or {}).get("mode2") or {}).get("enabled") if c1 == 200 else None
     t0 = time.time()
-    c2, j2 = shop_call("GET", "/me", timeout=(10, 30))
+    c2, j2 = shop_call("GET", "/me", timeout=(30, 40))
     t2 = time.time() - t0
     bal = (j2.get("me") or {}).get("walletToman") if c2 == 200 else None
     ctx.send(f"🛒 تست اتصال به {SHOP_HOST}\n\n/storefront → HTTP {c1} ({t1:.1f}s) | mode2 فعال: {m2}\n"
@@ -2709,6 +2714,8 @@ def handle_callback(cb):
         return
 
     # ---- کاربر عادی ----
+    if data in ("topup", "tm1", "tm2") or data.startswith("tp2"):
+        log(f"🔘 دکمه {data} از کاربر {uid} | شارژ فوری فعال: {shop_enabled()}")
     if data == "menu" or data == "cancel":
         steps.pop(chat_id, None)
         return show_menu(ctx)
