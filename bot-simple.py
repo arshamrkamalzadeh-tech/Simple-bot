@@ -1127,10 +1127,50 @@ def topup2_cancel(ctx, rid):
     ctx.send("❌ درخواست شارژ فوری لغو شد.", ikb([[btn("💳 شارژ کیف پول", "topup"), btn("🏠 منو", "menu")]]))
 
 
+def _net_probe(host, port=443):
+    """مرحله‌به‌مرحله می‌سنجه کجا گیر می‌کنه: DNS ← TCP ← TLS ← جواب HTTP (بدون پروکسی)."""
+    import socket
+    import ssl
+    out = []
+    t0 = time.time()
+    try:
+        ip = socket.gethostbyname(host)
+        out.append(f"DNS ✓ {ip} ({time.time() - t0:.1f}s)")
+    except Exception as e:
+        return out + [f"DNS ✗ {type(e).__name__}"]
+    t0 = time.time()
+    try:
+        raw = socket.create_connection((ip, port), timeout=10)
+        out.append(f"TCP ✓ ({time.time() - t0:.1f}s)")
+    except Exception as e:
+        return out + [f"TCP ✗ {type(e).__name__}"]
+    try:
+        t0 = time.time()
+        tls = ssl.create_default_context().wrap_socket(raw, server_hostname=host)
+        out.append(f"TLS ✓ ({time.time() - t0:.1f}s)")
+        t0 = time.time()
+        tls.sendall(f"GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+        first = tls.recv(24)
+        out.append(f"HTTP ✓ {first[:12]!r} ({time.time() - t0:.1f}s)")
+    except Exception as e:
+        out.append(f"{'HTTP' if 'TLS ✓' in ' '.join(out) else 'TLS'} ✗ {type(e).__name__}")
+    finally:
+        try:
+            raw.close()
+        except Exception:
+            pass
+    return out
+
+
 def admin_shoptest(ctx):
     """/shoptest (فقط ادمین): اتصال به فروشگاه رو از همین سرور تست می‌کنه، بدون ساخت درخواست شارژ."""
     if not shop_enabled():
         return ctx.send("⚠️ SHOP_TOKEN یا SHOP_USERNAME/SHOP_PASSWORD تنظیم نشده.")
+    try:
+        my_ip = SESSION.get("https://api.ipify.org", timeout=8).text.strip()
+    except Exception:
+        my_ip = "؟"
+    ctx.send(f"🔎 IP خروجی این سرور: {my_ip}\n" + "\n".join(_net_probe(SHOP_HOST)))
     t0 = time.time()
     c1, j1 = shop_call("GET", "/storefront", timeout=(30, 40))
     t1 = time.time() - t0
